@@ -1,0 +1,2864 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+<title>HALO RUN — Cyber Shinobi</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body { background: #000; height: 100%; overflow: hidden; }
+  body { display: flex; align-items: center; justify-content: center; font-family: Arial, sans-serif; -webkit-user-select: none; user-select: none; touch-action: none; }
+  #wrap { position: relative; width: min(100vw, 177.78vh); }
+  canvas { display: block; width: 100%; height: auto; background: #05060f; border-radius: 6px; }
+
+  #menuWrap { position: absolute; left: 0; top: 50%; transform: translateY(-50%); width: 100%; aspect-ratio: 13/6; display: none; z-index: 6; }
+  #menuWrap video { width: 100%; height: 100%; display: block; border-radius: 6px; background: #05060f; }
+  #menuWrap button { position: absolute; left: 11%; width: 28%; top: 51%; height: 13%; background: transparent; border: none; cursor: pointer; padding: 0; }
+  #menuWrap #menuHelp { top: 64%; height: 11%; }
+  #menuWrap button:hover, #menuWrap button:focus-visible { outline: 1px solid #ff8e92; box-shadow: 0 0 20px red; border-radius: 2em; }
+  #devbar { position: absolute; left: 50%; transform: translateX(-50%); bottom: 6px; display: none; gap: 6px; z-index: 5; flex-wrap: wrap; justify-content: center; }
+  #devbar.open { display: flex; }
+  #devbar button { background: rgba(16,18,30,.92); color: #ffd166; border: 1px solid #ffd166; border-radius: 6px; font: 700 10px Arial; padding: 5px 7px; cursor: pointer; }
+  #rotate { position: fixed; inset: 0; background: #05060f; color: #fff; display: none; align-items: center; justify-content: center; text-align: center; font: 700 17px/1.5 Arial; z-index: 20; padding: 24px; }
+  @media (orientation: portrait) and (max-width: 700px) { #rotate { display: flex; } }
+</style>
+<script src="assets1.js"></script><script src="assets2.js"></script><script src="assets3.js"></script><script src="assets4.js"></script><script src="assets5.js"></script><script src="assets6.js"></script></head>
+<body>
+<div id="wrap">
+  <canvas id="game" width="960" height="540"></canvas>
+  <div id="menuWrap">
+    <video id="menuVideo" loop muted playsinline autoplay poster="asset-kf69682c683.jpg" src="menu.mp4"></video>
+    <button id="menuStart" aria-label="Start Run"></button>
+    <button id="menuHelp" aria-label="How to Play"></button>
+    <button id="menuLab" aria-label="Animation Lab" style="left:auto;right:2.5%;top:auto;bottom:2.5%;width:17%;height:9%;background:rgba(5,5,12,.55);color:#ffd166;font:900 11px Arial;letter-spacing:.12em;border:1px solid rgba(255,209,102,.5);border-radius:6px;">LAB</button>
+  </div>
+  <div id="devbar">
+    <button onclick="devSkip()">+500m</button>
+    <button onclick="devOverdrive()">OVERDRIVE</button>
+    <button onclick="devRonin()">RONIN</button>
+    <button onclick="devSky()">SKY</button>
+    <button onclick="devThrower()">THROWER</button>
+  </div>
+</div>
+<div id="rotate">ROTATE YOUR PHONE<br>Landscape plays best</div>
+<script>
+'use strict';
+// ============================================================
+// HALO: CYBER SHINOBI — GROUND RUN (Will's pivot, 2026-12-31)
+// One level. She runs. Enemies come to her: jump them, cut them,
+// block them, dodge them. Transitional + recovery animations.
+// The upper level comes later, only when the ground feels right.
+// ============================================================
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+const W = 960, H = 540;
+const GROUND_Y = 452;                 // her feet, and every enemy's feet
+const HALO_X = 210;
+
+// ---------- tuning ----------
+const CONFIG = {
+  startCharges: 3, maxCharges: 3, swordRecharge: 4, // she starts with a full rack of 3 (Will) — unlimited would be no fun; seconds per charge back, idle only
+  jumpV: 900, gravity: 2450, fastFall: 1050,
+  slashRange: 128, contactRange: 36,
+  attackTime: 0.18, recoverTime: 0.24,
+  dodgeTime: 0.6, dodgeCd: 6, blockTime: 0.5, blockCd: 8,
+  milestones: [ // Phantom Overdrive windows (start m -> skip-to m)
+    { at: 500, to: 750 }, { at: 1000, to: 1400 }, { at: 2000, to: 2600 },
+    { at: 3500, to: 4300 }, { at: 5000, to: 6000 }
+  ],
+  odStep: 2000, odSkip: 1000, odChargeTime: 1.2, odSpeed: 1.3,
+  unlockJumpAt: 10, unlockDodgeAt: 20, perfectWindow: 0.25, comboWindow: 2.6,
+  aerial: {
+    strikeSpeed: 620, windup: 0.9, lockGrace: 1.2,
+    bands: [ // distance m -> formation size
+      { from: 250, n: 1 }, { from: 750, n: 1 }, { from: 1400, n: 2 }, { from: 2600, n: 3 }
+    ]
+  }
+};
+function milestoneFor(idx) {
+  if (idx < CONFIG.milestones.length) return CONFIG.milestones[idx];
+  const extra = idx - CONFIG.milestones.length + 1;
+  return { at: 5000 + extra * CONFIG.odStep, to: 5000 + extra * CONFIG.odStep + CONFIG.odSkip };
+}
+function speedMultiplier(d) { // the four stages drive the world's pace (Will): WALK / JOG / RUN / SPRINT
+  const t = S ? S.elapsed : 0;
+  if (t < 10) return 0.5;
+  if (t < 20) return 0.75 + (t - 10) * 0.02;
+  if (t < 30) return 0.98 + (t - 20) * 0.027;
+  return Math.min(1.32 + d / 2600, 2.6);
+}
+function baseScroll(d) { return 265 * speedMultiplier(d); } // px/s of world flow
+
+// ---------- environments ----------
+const ENVS = [
+  { to: 1000, name: 'THE CYBER FOREST', tint: null },
+  { to: 2600, name: 'THE CRIMSON DISTRICT', tint: 'rgba(120,10,30,0.16)' },
+  { to: Infinity, name: 'ZONE7CITY OVERDRIVE', tint: 'rgba(20,40,120,0.15)' }
+];
+function envAt(d) { return ENVS.find(e => d < e.to) || ENVS[ENVS.length - 1]; }
+
+// ---------- supplied art ----------
+const ART = { forest: new Image(), branch: new Image(), cast: new Image() };
+ART.forest.src = ASSETS.ka7f91d6767;
+ART.branch.src = ASSETS.ked39ba533c;
+ART.cast.src = ASSETS.k4197fbec35;
+const TITLE_ART = new Image();
+TITLE_ART.src = ASSETS.kc238d0c8e3;
+const POSES = { dodge: new Image(), block: new Image(), land: new Image(), strike: new Image(), rise: new Image(), gslash: new Image(), recover: new Image(), dgather: new Image(), dexit: new Image(), braise: new Image(), rslash: new Image(), bimpact: new Image(), brelease: new Image(), windup: new Image(), droll: new Image(), tuck: new Image(), sdive: new Image(), twind: new Image(), trel: new Image(), stride: new Image(), dbl: new Image(), sprint: new Image(), passing: new Image(), glide: new Image(), arec: new Image(), slamimp: new Image(), hero: new Image(), a01: new Image(), a02: new Image(), a03: new Image(), a04: new Image(), c01: new Image(), c02: new Image(), c03: new Image(), c04: new Image(), c05: new Image(), c06: new Image(), d03: new Image(), d04: new Image(), r01: new Image(), r03: new Image(), r04: new Image(), h3: new Image(), h4: new Image(), j1: new Image(), j2: new Image(), j3: new Image(), j4: new Image(), k1: new Image(), k3: new Image(), k4: new Image(), p2: new Image(), p3: new Image(), p4: new Image(), s4: new Image(), v1: new Image(), v2: new Image(), v3: new Image(), v4: new Image(), w1: new Image(), w2: new Image(), w3: new Image(), w4: new Image(), wc1: new Image(), wc2: new Image(), wc3: new Image(), wc4: new Image(), wi: new Image(), wo: new Image(), r21: new Image(), r22: new Image(), r23: new Image(), r24: new Image() };
+// enemy death routes — a kill is a short film now, not a pop
+const VICTIM = { n1: new Image(), n2: new Image(), n3: new Image(), n4: new Image(), l1: new Image(), l2: new Image(), l3: new Image(), l4: new Image(), t1: new Image(), t2: new Image(), t3: new Image(), t4: new Image(), r1: new Image(), r2: new Image(), r3: new Image(), r4: new Image(), y1: new Image(), y2: new Image(), y3: new Image(), y4: new Image(), b1: new Image(), b2: new Image(), b3: new Image(), b4: new Image() };
+const DEATH_ROUTES = { cut: ['n1', 'n2', 'n4'], low: ['n1', 'n3', 'n4'], slam: ['l1', 'l2', 'l3', 'l4'], proj: ['t1', 't2', 't3', 't4'], ronin: ['r1', 'r2', 'r3', 'r4'], roninOD: ['b1', 'b2'], sky: ['y1', 'y2', 'y3', 'y4'], skyOD: ['b3', 'b4'] };
+POSES.dodge.src = ASSETS.k3e50456ca5;
+POSES.block.src = ASSETS.k46df79cfcf;
+POSES.land.src = ASSETS.kcdf9b244c3;
+POSES.strike.src = ASSETS.k8fc8d93401;
+POSES.rise.src = ASSETS.k4a0e4324ce;
+POSES.gslash.src = ASSETS.k9d4293320b;
+POSES.recover.src = ASSETS.kb01fda77ed;
+POSES.dgather.src = ASSETS.k2b9ee2c0f7;
+POSES.dexit.src = ASSETS.k9da0567ba6;
+POSES.braise.src = ASSETS.k336a09442b;
+POSES.rslash.src = ASSETS.ka1d1fe2bbe;
+POSES.bimpact.src = ASSETS.k505a54bfc3;
+POSES.brelease.src = ASSETS.kf06b6f885e;
+POSES.windup.src = ASSETS.ke431c1171a;
+POSES.droll.src = ASSETS.k26e7835196;
+POSES.tuck.src = ASSETS.kb6570ba9b0;
+POSES.sdive.src = ASSETS.kdf322e62a2;
+POSES.twind.src = ASSETS.k6df8f2af22;
+POSES.trel.src = ASSETS.k47ab28d1c9;
+POSES.stride.src = ASSETS.k67ec1951a5;
+POSES.dbl.src = ASSETS.k3a086cbc6d;
+POSES.sprint.src = ASSETS.k1d6aaba063;
+POSES.passing.src = ASSETS.k0b8c05d009;
+POSES.glide.src = ASSETS.k52f25e01fb;
+POSES.arec.src = ASSETS.k0d731a9031;
+POSES.slamimp.src = ASSETS.k92b1ba3333;
+POSES.hero.src = ASSETS.kad849ac93e;
+POSES.a01.src = ASSETS.kdb2036cfb6;
+POSES.a02.src = ASSETS.k8472919b68;
+POSES.a03.src = ASSETS.kea17405f99;
+POSES.a04.src = ASSETS.k4c831e99ce;
+POSES.c01.src = ASSETS.k766dbde73f;
+POSES.c02.src = ASSETS.kc422a7d034;
+POSES.c03.src = ASSETS.k620ff4aeff;
+POSES.c04.src = ASSETS.k8b7456fece;
+POSES.c05.src = ASSETS.k94e4dc79ea;
+POSES.c06.src = ASSETS.kabfbfde05f;
+POSES.d03.src = ASSETS.k5d8f46adb1;
+POSES.d04.src = ASSETS.k521252cdbd;
+POSES.r01.src = ASSETS.k45f43e0147;
+POSES.r03.src = ASSETS.k270ecbc667;
+POSES.r04.src = ASSETS.kb19ff0fc7d;
+POSES.h3.src = ASSETS.k337cba6b5f;
+POSES.h4.src = ASSETS.kf7cd7d688c;
+POSES.j1.src = ASSETS.k7f17e69436;
+POSES.j2.src = ASSETS.kb6b60b1bc3;
+POSES.j3.src = ASSETS.k9ce9a5736b;
+POSES.j4.src = ASSETS.k644480b12d;
+POSES.k1.src = ASSETS.kd96e8f0a75;
+POSES.k3.src = ASSETS.k5d658baaba;
+POSES.k4.src = ASSETS.k2a3193293a;
+POSES.p2.src = ASSETS.k22c8ea746e;
+POSES.p3.src = ASSETS.kec35cd0907;
+POSES.p4.src = ASSETS.k27aea244dc;
+POSES.s4.src = ASSETS.k5e7013c396;
+POSES.v1.src = ASSETS.k67bb9b4c23;
+POSES.v2.src = ASSETS.k9380c24fc5;
+POSES.v3.src = ASSETS.kdb52dfd1ec;
+POSES.v4.src = ASSETS.kc1742e2515;
+POSES.w1.src = ASSETS.k9c4d18dee9;
+POSES.w2.src = ASSETS.k8e18cf3500;
+POSES.w3.src = ASSETS.k26b654d40d;
+POSES.w4.src = ASSETS.k747535a7e7;
+POSES.wc1.src = ASSETS.k0536a5f934;
+POSES.wc2.src = ASSETS.k78f872c3e4;
+POSES.wc3.src = ASSETS.ked25fda086;
+POSES.wc4.src = ASSETS.ka73441d9b0;
+POSES.wi.src = ASSETS.kf7a9a9fdab;
+POSES.wo.src = ASSETS.kb571684cf1;
+
+// ===== SNAP V2 — paired-choreography assets (Combat Lab) =====
+// LAB: Halo poses under their Lab IDs, the exact frames the routes were authored against.
+// EDUEL: the Duelist, E1-E12. Both registered to one baseline + one body size.
+const LAB = {};
+LAB['01'] = new Image(); LAB['01'].src = ASSETS.k8c5a8f7334;
+LAB['02'] = new Image(); LAB['02'].src = ASSETS.k2d69774045;
+LAB['03'] = new Image(); LAB['03'].src = ASSETS.k2ae3789829;
+LAB['04'] = new Image(); LAB['04'].src = ASSETS.k5be4564cf0;
+LAB['05'] = new Image(); LAB['05'].src = ASSETS.kd1047237ad;
+LAB['06'] = new Image(); LAB['06'].src = ASSETS.k35220d09d5;
+LAB['07'] = new Image(); LAB['07'].src = ASSETS.kd9da8e02f7;
+LAB['08'] = new Image(); LAB['08'].src = ASSETS.k83630c2465;
+LAB['09'] = new Image(); LAB['09'].src = ASSETS.k20c15abb6d;
+LAB['10'] = new Image(); LAB['10'].src = ASSETS.k642c654743;
+LAB['11'] = new Image(); LAB['11'].src = ASSETS.k48b9a5d356;
+LAB['12'] = new Image(); LAB['12'].src = ASSETS.k14ab6ee5fe;
+LAB['A-02'] = new Image(); LAB['A-02'].src = ASSETS.kb3670e2a8d;
+LAB['C-01'] = new Image(); LAB['C-01'].src = ASSETS.k88438eef69;
+LAB['C-02'] = new Image(); LAB['C-02'].src = ASSETS.kdee18972bf;
+LAB['C-03'] = new Image(); LAB['C-03'].src = ASSETS.k30342524e6;
+LAB['C-04'] = new Image(); LAB['C-04'].src = ASSETS.k4d21cc0c70;
+LAB['C-05'] = new Image(); LAB['C-05'].src = ASSETS.k7138930cda;
+LAB['C-06'] = new Image(); LAB['C-06'].src = ASSETS.k217e792a0d;
+LAB['D-01'] = new Image(); LAB['D-01'].src = ASSETS.k9cf3c6a676;
+LAB['D-02'] = new Image(); LAB['D-02'].src = ASSETS.kf245b17d18;
+LAB['D-03'] = new Image(); LAB['D-03'].src = ASSETS.kcba3c7c18d;
+LAB['D-04'] = new Image(); LAB['D-04'].src = ASSETS.kf27fab2f6b;
+LAB['F-01'] = new Image(); LAB['F-01'].src = ASSETS.kbc4150d2c2;
+LAB['F-02'] = new Image(); LAB['F-02'].src = ASSETS.k324f13bb35;
+LAB['F-04'] = new Image(); LAB['F-04'].src = ASSETS.k5e573c7f12;
+LAB['F-08'] = new Image(); LAB['F-08'].src = ASSETS.k3eac8ae896;
+LAB['G1'] = new Image(); LAB['G1'].src = ASSETS.kb8d96dc5eb;
+LAB['G2'] = new Image(); LAB['G2'].src = ASSETS.kbd9c070c57;
+LAB['G3'] = new Image(); LAB['G3'].src = ASSETS.k714bc5c0c2;
+LAB['G4'] = new Image(); LAB['G4'].src = ASSETS.k2858858a80;
+LAB['H3'] = new Image(); LAB['H3'].src = ASSETS.kbc3863a346;
+LAB['H4'] = new Image(); LAB['H4'].src = ASSETS.k21f31fbfab;
+LAB['J2'] = new Image(); LAB['J2'].src = ASSETS.k37e4eb5951;
+LAB['J4'] = new Image(); LAB['J4'].src = ASSETS.k63b18f92a2;
+LAB['K1'] = new Image(); LAB['K1'].src = ASSETS.k3555d869df;
+LAB['K3'] = new Image(); LAB['K3'].src = ASSETS.kd20509108d;
+LAB['K4'] = new Image(); LAB['K4'].src = ASSETS.kecd02898bd;
+LAB['P1'] = new Image(); LAB['P1'].src = ASSETS.k41141442d2;
+LAB['P2'] = new Image(); LAB['P2'].src = ASSETS.k9dc34a610c;
+LAB['P3'] = new Image(); LAB['P3'].src = ASSETS.kf728321e75;
+LAB['P4'] = new Image(); LAB['P4'].src = ASSETS.k8f28742fc2;
+LAB['R-01'] = new Image(); LAB['R-01'].src = ASSETS.k71c3f171e2;
+LAB['R-02'] = new Image(); LAB['R-02'].src = ASSETS.k7d0447951f;
+LAB['R-03'] = new Image(); LAB['R-03'].src = ASSETS.k4d5900949e;
+LAB['S1'] = new Image(); LAB['S1'].src = ASSETS.k9b8574cc0b;
+LAB['S2'] = new Image(); LAB['S2'].src = ASSETS.k32136386fa;
+LAB['S3'] = new Image(); LAB['S3'].src = ASSETS.k32600f3299;
+LAB['S4'] = new Image(); LAB['S4'].src = ASSETS.k066dc64394;
+LAB['V1'] = new Image(); LAB['V1'].src = ASSETS.kf4b7903976;
+LAB['V2'] = new Image(); LAB['V2'].src = ASSETS.k76e3b806ab;
+LAB['V3'] = new Image(); LAB['V3'].src = ASSETS.k2703e2ad38;
+LAB['V4'] = new Image(); LAB['V4'].src = ASSETS.k54461ed538;
+LAB['W-01'] = new Image(); LAB['W-01'].src = ASSETS.k498a702b7f;
+LAB['W-02'] = new Image(); LAB['W-02'].src = ASSETS.k69849b53dd;
+LAB['W-03'] = new Image(); LAB['W-03'].src = ASSETS.k6b65f0e0df;
+LAB['W-04'] = new Image(); LAB['W-04'].src = ASSETS.ka23130aa49;
+LAB['WC-01'] = new Image(); LAB['WC-01'].src = ASSETS.k297cb9af1a;
+LAB['WI-01'] = new Image(); LAB['WI-01'].src = ASSETS.k69c98181d4;
+LAB['WO-01'] = new Image(); LAB['WO-01'].src = ASSETS.k0ce728eb97;
+const EDUEL = {};
+EDUEL['E1'] = new Image(); EDUEL['E1'].src = ASSETS.k1ec918e978;
+EDUEL['E10'] = new Image(); EDUEL['E10'].src = ASSETS.k1dc86d6ce6;
+EDUEL['E11'] = new Image(); EDUEL['E11'].src = ASSETS.k666efccab4;
+EDUEL['E12'] = new Image(); EDUEL['E12'].src = ASSETS.k901dc0c9ac;
+EDUEL['E2'] = new Image(); EDUEL['E2'].src = ASSETS.kd1cee43c05;
+EDUEL['E4'] = new Image(); EDUEL['E4'].src = ASSETS.k072a628ca9;
+EDUEL['E5'] = new Image(); EDUEL['E5'].src = ASSETS.k5fb56e76e2;
+EDUEL['E6'] = new Image(); EDUEL['E6'].src = ASSETS.k476de333f3;
+EDUEL['E7'] = new Image(); EDUEL['E7'].src = ASSETS.k93dd10d838;
+EDUEL['E8'] = new Image(); EDUEL['E8'].src = ASSETS.kf829b193c1;
+EDUEL['E9'] = new Image(); EDUEL['E9'].src = ASSETS.kfaf5382b4a;
+const ROUTES = {"Block": {"t": "contact", "hit": [10, -62], "f": [["F-01", "E1", 310, 0, 0, 165], ["11", "E5", 217, 0, 0, 155], ["01", "E2", 153, 0, 0, 125], ["01", "E2", 112, 0, 0, 65], ["02", "E4", 73, 0, 0, 150], ["02", "E7", 89, 0, 0, 95], ["03", "E7", 120, 0, 0, 110], ["11", "E5", 165, 0, 0, 160]]}, "Parry": {"t": "contact", "hit": [10, -62], "f": [["11", "E1", 300, 0, 0, 165], ["01", "E2", 216, 0, 0, 155], ["P1", "E2", 159, 0, 0, 125], ["P1", "E2", 112, 0, 0, 65], ["02", "E4", 73, 0, 0, 150], ["P2", "E7", 84, 0, 0, 95], ["K3", "N1", 66, 0, 0, 110], ["F-08", "N4", 130, 0, 0, 160]]}, "Ground attack": {"t": "contact", "hit": [51, -55], "f": [["F-01", "E1", 310, 0, 0, 165], ["11", "E1", 240, 0, 0, 155], ["C-01", "E5", 171, 0, 0, 125], ["04", "E2", 120, 0, 0, 65], ["C-03", "E2", 72, 0, 0, 150], ["K1", "N1", 42, 0, 0, 95], ["K3", "N2", -20, 0, 0, 110], ["K4", "N4", -90, 0, 0, 160]]}, "Air attack": {"t": "contact", "hit": [64, -58], "f": [["12", "E1", 310, 24, 0, 165], ["07", "E9", 228, 56, 32, 155], ["F-04", "E9", 158, 86, 58, 125], ["04", "E10", 110, 95, 78, 65], ["C-03", "E10", 86, 94, 87, 150], ["J2", "Y1", 110, 93, 74, 95], ["J4", "Y3", 145, 62, 45, 110], ["F-08", "Y4", 220, 36, 15, 160]]}, "Air block": {"t": "contact", "hit": [16, -58], "f": [["12", "E1", 310, 30, 0, 165], ["07", "E9", 218, 65, 32, 155], ["F-04", "E9", 169, 77, 59, 125], ["H3", "E9", 116, 82, 84, 65], ["H3", "E10", 85, 86, 90, 150], ["H4", "E7", 115, 75, 82, 95], ["F-08", "E11", 149, 50, 55, 110], ["J4", "E12", 182, 25, 0, 160]]}, "Roll": {"t": "miss", "hit": null, "f": [["11", "E1", 300, 0, 0, 165], ["D-01", "E5", 208, 0, 0, 155], ["D-02", "E2", 156, 0, 0, 125], ["G1", "E2", 102, 0, 0, 65], ["05", "E4", 35, 0, 21, 117], ["D-03", "E8", -36, 0, 0, 95], ["06", "E8", -116, 0, 0, 110], ["G4", "E12", -190, 0, 0, 160]]}, "Slide": {"t": "miss", "hit": null, "f": [["F-01", "E1", 310, 0, 0, 165], ["11", "E5", 210, 0, 0, 155], ["G1", "E2", 141, 0, 0, 125], ["G2", "E2", 87, 0, 0, 65], ["G2", "E4", 26, 0, 12, 117], ["G3", "E4", -53, 0, 12, 95], ["G4", "E8", -122, 0, 0, 110], ["F-01", "E12", -180, 0, 0, 160]]}, "Air dodge": {"t": "miss", "hit": null, "f": [["12", "E1", 310, 15, 0, 165], ["F-04", "E9", 228, 46, 40, 155], ["V1", "E9", 172, 64, 80, 125], ["V1", "E10", 102, 38, 109, 65], ["V2", "E10", 25, 26, 126, 117], ["V3", "E10", -53, 42, 117, 95], ["V4", "E11", -132, 58, 65, 110], ["F-04", "E12", -197, 70, 0, 160]]}, "Slam": {"t": "contact", "hit": [20, -57], "f": [["12", "E1", 210, 58, 0, 165], ["07", "E5", 134, 121, 0, 155], ["S1", "L1", 83, 154, 0, 125], ["S2", "L1", 45, 98, 0, 65], ["08", "L2", 28, 53, 0, 167], ["S3", "L3", 29, 0, 0, 95], ["S4", "L4", 37, 0, 0, 110], ["C-02", "L4", 70, 15, 0, 160]]}, "Triple finisher": {"t": "contact", "hit": [44, -74], "f": [["C-01", "E1", 270, 0, 0, 165], ["04", "E5", 185, 0, 0, 155], ["C-03", "E6", 111, 12, 0, 125], ["C-04", "E7", 94, 19, 0, 65], ["C-05", "E7", 66, 18, 0, 150], ["A-02", "N1", 55, 12, 0, 95], ["C-06", "N2", 36, 0, 0, 110], ["F-08", "N4", -35, 0, 0, 160]]}, "Reflect": {"t": "reflect", "hit": [35, -80], "f": [["11", "E5", 300, 0, 0, 165], ["01", "E5", 296, 0, 0, 155], ["01", "E5", 286, 0, 0, 125], ["P1", "E5", 274, 0, 0, 65], ["P2", "E5", 257, 0, 0, 150], ["03", "E5", 235, 0, 0, 95], ["11", "T1", 214, 0, 0, 110], ["F-01", "T4", 185, 0, 0, 160]]}, "Ronin counter": {"t": "contact", "hit": [-47, -71], "f": [["11", "R1", -239, 0, 0, 165], ["11", "R1", -192, 0, 0, 155], ["01", "R1", -135, 0, 0, 125], ["02", "R1", -91, 0, 0, 65], ["P3", "R1", -72, 0, 0, 150], ["P4", "R2", -107, 0, 0, 95], ["F-01", "R3", -159, 0, 0, 110], ["F-01", "R4", -214, 0, 0, 160]]}, "The Walk": {"t": "contact", "hit": [52, -42], "f": [["WI-01", "E1", 310, 0, 0, 165], ["W-01", "E1", 230, 0, 0, 155], ["W-02", "E5", 167, 0, 0, 125], ["W-03", "E2", 120, 0, 0, 65], ["WC-01", "E2", 72, 0, 0, 150], ["W-04", "N1", 35, 0, 0, 95], ["W-01", "N2", -22, 0, 0, 110], ["WO-01", "N4", -117, 0, 0, 160]]}, "Landing": {"t": "pose", "hit": null, "f": [["07", null, 310, 120, 0, 110], ["F-04", null, 217, 102, 0, 100], ["J4", null, 153, 67, 0, 90], ["F-08", null, 112, 30, 0, 65], ["11", null, 73, 0, 0, 117], ["R-02", null, 89, 0, 0, 75], ["R-03", null, 120, 0, 0, 85], ["F-01", null, 165, 0, 0, 100]]}, "Jump": {"t": "pose", "hit": null, "f": [["F-01", null, 310, 0, 0, 110], ["R-01", null, 217, 0, 0, 100], ["R-02", null, 153, 0, 0, 90], ["R-03", null, 112, 0, 0, 65], ["12", null, 73, 16, 0, 100], ["07", null, 89, 60, 0, 75], ["F-04", null, 120, 98, 0, 85], ["F-08", null, 165, 75, 0, 100]]}, "Double jump": {"t": "pose", "hit": null, "f": [["F-04", null, 310, 65, 0, 110], ["J4", null, 217, 50, 0, 100], ["F-08", null, 153, 40, 0, 90], ["07", null, 112, 34, 0, 65], ["12", null, 73, 48, 0, 117], ["07", null, 89, 86, 0, 75], ["F-04", null, 120, 121, 0, 85], ["J4", null, 165, 103, 0, 100]]}, "Float": {"t": "pose", "hit": null, "f": [["12", null, 310, 25, 0, 110], ["07", null, 217, 61, 0, 100], ["07", null, 153, 91, 0, 90], ["F-04", null, 112, 107, 0, 65], ["F-04", null, 73, 110, 0, 133], ["F-08", null, 89, 93, 0, 75], ["J4", null, 120, 46, 0, 85], ["11", null, 165, 0, 0, 100]]}, "Cancel slash to guard": {"t": "pose", "hit": [10, -62], "f": [["F-01", "E1", 310, 0, 0, 110], ["C-01", "E5", 217, 0, 0, 100], ["04", "E2", 153, 0, 0, 90], ["01", "E2", 112, 0, 0, 65], ["02", "E4", 73, 0, 0, 150], ["03", "E7", 89, 0, 0, 75], ["D-04", "E7", 120, 0, 0, 85], ["11", "E5", 165, 0, 0, 100]]}, "Cancel slide to jump": {"t": "pose", "hit": null, "f": [["F-01", null, 310, 0, 0, 110], ["G1", null, 217, 0, 0, 100], ["G2", null, 153, 0, 0, 90], ["G3", null, 112, 0, 0, 65], ["12", null, 73, 18, 0, 117], ["07", null, 89, 60, 0, 75], ["F-04", null, 120, 95, 0, 85], ["F-08", null, 165, 77, 0, 100]]}, "Cancel float to slam": {"t": "pose", "hit": null, "f": [["07", null, 310, 108, 0, 110], ["F-04", null, 217, 118, 0, 100], ["F-04", null, 153, 116, 0, 90], ["S1", null, 112, 113, 0, 65], ["S2", null, 73, 91, 0, 100], ["08", null, 89, 53, 0, 75], ["S3", null, 120, 0, 0, 85], ["S4", null, 165, 0, 0, 100]]}, "Dodge exit": {"t": "pose", "hit": null, "f": [["D-01", null, 310, 0, 0, 110], ["D-02", null, 217, 0, 0, 100], ["05", null, 153, 0, 0, 90], ["D-03", null, 112, 0, 0, 65], ["06", null, 73, 0, 0, 117], ["G4", null, 89, 0, 0, 75], ["R-01", null, 120, 0, 0, 85], ["F-01", null, 165, 0, 0, 100]]}, "Throw": {"t": "pose", "hit": null, "f": [["F-01", null, 310, 0, 0, 110], ["11", null, 217, 0, 0, 100], ["09", null, 153, 0, 0, 90], ["09", null, 112, 0, 0, 65], ["10", null, 73, 0, 0, 117], ["10", null, 89, 0, 0, 75], ["11", null, 120, 0, 0, 85], ["F-01", null, 165, 0, 0, 100]]}, "Run to Walk": {"t": "pose", "hit": null, "f": [["F-01", null, 310, 0, 0, 110], ["F-02", null, 217, 0, 0, 100], ["R-01", null, 153, 0, 0, 90], ["WI-01", null, 112, 0, 0, 65], ["W-01", null, 73, 0, 0, 117], ["W-02", null, 89, 0, 0, 75], ["W-03", null, 120, 0, 0, 85], ["W-04", null, 165, 0, 0, 100]]}, "Walk to sprint": {"t": "pose", "hit": null, "f": [["W-01", null, 310, 0, 0, 110], ["W-02", null, 217, 0, 0, 100], ["W-03", null, 153, 0, 0, 90], ["W-04", null, 112, 0, 0, 65], ["WO-01", null, 73, 0, 0, 100], ["R-03", null, 89, 0, 0, 75], ["F-01", null, 120, 0, 0, 85], ["F-02", null, 165, 0, 0, 100]]}};
+const GS = 960 / 844; // reference-stage scale: authored gaps/lifts -> game px
+POSES.r21.src = ASSETS.kc9a3110da2;
+POSES.r22.src = ASSETS.k46888eed20;
+POSES.r23.src = ASSETS.kf06ee6dd0d;
+POSES.r24.src = ASSETS.k16266af03e;
+VICTIM.n1.src = ASSETS.k7401edda91;
+VICTIM.n2.src = ASSETS.k87ebb1953b;
+VICTIM.n3.src = ASSETS.k2fb3393532;
+VICTIM.n4.src = ASSETS.k30cbefb009;
+VICTIM.l1.src = ASSETS.kd726d2c984;
+VICTIM.l2.src = ASSETS.k8d1c74c280;
+VICTIM.l3.src = ASSETS.k7948401efe;
+VICTIM.l4.src = ASSETS.kc2f88aaf8a;
+VICTIM.t1.src = ASSETS.kf9f3fbe261;
+VICTIM.t2.src = ASSETS.k06e0fb4226;
+VICTIM.t3.src = ASSETS.ka22ffbc26e;
+VICTIM.t4.src = ASSETS.k2ce73ffa68;
+VICTIM.r1.src = ASSETS.k2104d59646;
+VICTIM.r2.src = ASSETS.k2af2a5100e;
+VICTIM.r3.src = ASSETS.kac827d0b96;
+VICTIM.r4.src = ASSETS.k44857202b2;
+VICTIM.y1.src = ASSETS.k54ff476553;
+VICTIM.y2.src = ASSETS.k95cdfbbe12;
+VICTIM.y3.src = ASSETS.ke63524b570;
+VICTIM.y4.src = ASSETS.k9f2ee080af;
+VICTIM.b1.src = ASSETS.k00738ade95;
+VICTIM.b2.src = ASSETS.ke13234f391;
+VICTIM.b3.src = ASSETS.kffa156f52d;
+VICTIM.b4.src = ASSETS.ka5f6b12514;
+const FX = { shot: new Image(), shotTail: new Image(), hostile: new Image(), hostileTail: new Image(), ret: new Image(), retTail: new Image(), shield: new Image(), slash: new Image(), impact: new Image(), burst: new Image(), shards: new Image(), counter: new Image(), evade: new Image(), slamfx: new Image(), odfx: new Image(), streaks: new Image(), ember: new Image(), petalfx: new Image(), rain: new Image(), lightning: new Image(), boot: new Image(), scan: new Image(), lock: new Image(), threat: new Image(), landing: new Image(), cooldown: new Image(), crack: new Image() };
+FX.shot.src = ASSETS.kb6b7d03869;
+FX.shotTail.src = ASSETS.k38c44481c6;
+FX.hostile.src = ASSETS.k40d427cc1a;
+FX.hostileTail.src = ASSETS.ke8b2930d75;
+FX.ret.src = ASSETS.k1ce35817eb;
+FX.retTail.src = ASSETS.k7f07db9a05;
+FX.shield.src = ASSETS.ka12289a45d;
+FX.slash.src = ASSETS.ka1265a5d67;
+FX.impact.src = ASSETS.k53322b8e35;
+FX.burst.src = ASSETS.k79af8acfbb;
+FX.shards.src = ASSETS.k4317c14626;
+FX.counter.src = ASSETS.k5b66fd6b7a;
+FX.evade.src = ASSETS.kc12123c399;
+FX.slamfx.src = ASSETS.k3868e49c7e;
+FX.odfx.src = ASSETS.k518cc82f78;
+FX.streaks.src = ASSETS.k0722b3d8d9;
+FX.ember.src = ASSETS.kbbfa8deb3d;
+FX.petalfx.src = ASSETS.kd05f81e443;
+FX.rain.src = ASSETS.kc0f5ceb00e;
+FX.lightning.src = ASSETS.k20f854a39c;
+FX.boot.src = ASSETS.kdc5540e879;
+FX.scan.src = ASSETS.k8807068ea8;
+FX.lock.src = ASSETS.k4e90951b6f;
+FX.threat.src = ASSETS.k01b2c3c18f;
+FX.landing.src = ASSETS.k4f541e1490;
+FX.cooldown.src = ASSETS.k4190a6d59c;
+FX.crack.src = ASSETS.kf127ef42b5;
+const WORLD = { forest: new Image(), crimson: new Image(), neon: new Image(), storm: new Image(), od: new Image(), skyline: new Image(), fog: new Image(), trees: new Image(), floor: new Image(), branch: new Image() };
+WORLD.forest.src = ASSETS.k07eef19acf;
+WORLD.crimson.src = ASSETS.kf159fbc246;
+WORLD.neon.src = ASSETS.k5a431810c7;
+WORLD.storm.src = ASSETS.kb8a083fc1c;
+WORLD.od.src = ASSETS.kaeb9632516;
+WORLD.skyline.src = ASSETS.k81f676eab8;
+WORLD.fog.src = ASSETS.k7a061d44ef;
+WORLD.trees.src = ASSETS.k90330f54f9;
+WORLD.floor.src = ASSETS.k0cd9cc5729;
+WORLD.branch.src = ASSETS.k1d3a25aa22;
+const RUN = [new Image(), new Image(), new Image(), new Image()];
+RUN[0].src = ASSETS.k9818eec47c;
+RUN[1].src = ASSETS.k623f8a7069;
+RUN[2].src = ASSETS.k959d3e8680;
+RUN[3].src = ASSETS.k8d54584ee6;
+const NRUN = [new Image(), new Image(), new Image()];
+NRUN[0].src = ASSETS.k8062df9b2c;
+NRUN[1].src = ASSETS.ke5b0731a88;
+NRUN[2].src = ASSETS.k5ce9c9fbc0;
+const POSE_ANCHOR = { dodge: 0.52, block: 0.50, land: 0.50, strike: 0.46, rise: 0.50, gslash: 0.50, recover: 0.50 };
+const CAST_ANCHOR = [1.09, 0.92, 1.13, 1.09]; // Halo, ninja, Ronin, Sky
+function artReady(im) { return im && im.complete && im.naturalWidth > 0; }
+// draw a keyed pose sprite: feet at (x, y), drawn height h
+function drawPose(img, anchorX, x, y, h, o) {
+  if (!artReady(img)) return false;
+  o = o || {};
+  ctx.save();
+  ctx.translate(x, y);
+  if (o.rot) ctx.rotate(o.rot);
+  if (o.alpha != null) ctx.globalAlpha = o.alpha;
+  if (o.ghost) ctx.globalCompositeOperation = 'lighter';
+  ctx.scale((o.flip ? -1 : 1) * (o.sx || 1), o.sy || 1);
+  const w = h * img.naturalWidth / img.naturalHeight;
+  ctx.drawImage(img, -w * anchorX, -h, w, h);
+  ctx.restore();
+  return true;
+}
+// draw a cast-atlas actor: feet at (x, y), height h
+function drawActor(n, x, y, h, o) {
+  if (!artReady(ART.cast)) return false;
+  o = o || {};
+  const cw = ART.cast.naturalWidth / 2, ch = ART.cast.naturalHeight / 2;
+  ctx.save();
+  ctx.translate(x, y);
+  if (o.rot) ctx.rotate(o.rot);
+  if (o.alpha != null) ctx.globalAlpha = o.alpha;
+  if (o.ghost) ctx.globalCompositeOperation = 'lighter';
+  ctx.scale((o.flip ? -1 : 1) * (o.sx || 1), o.sy || 1);
+  ctx.drawImage(ART.cast, (n % 2) * cw, Math.floor(n / 2) * ch, cw, ch,
+    -h * 0.6, -h * CAST_ANCHOR[n], h * 1.2, h * 1.2);
+  ctx.restore();
+  return true;
+}
+// run-cycle frame: feet at (x, y), height h, anchored by the frame's own width
+function drawRunFrame(img, x, y, h, o) {
+  return drawPose(img, 0.46, x, y, h, o);
+}
+
+// ---------- sound (tiny synth, no assets) ----------
+let soundOn = true;
+// ---------- soundtrack: Will Cellus, producer — the game's own beat ----------
+let MUSIC = null, musicStarted = false;
+try {
+  MUSIC = new Audio();
+  MUSIC.src = '"track.mp3"';
+  MUSIC.loop = true;
+  MUSIC.volume = 0.42;
+  MUSIC.preload = 'auto';
+} catch (e) { MUSIC = null; }
+function syncMusic() {
+  if (!MUSIC) return;
+  if (soundOn && musicStarted) { MUSIC.play().catch(() => {}); } else { MUSIC.pause(); }
+}
+try { soundOn = localStorage.getItem('haloSound') !== '0'; } catch (e) {}
+let AC = null;
+function beep(freq, dur, type, vol, slide) {
+  if (!soundOn) return;
+  try {
+    AC = AC || new (window.AudioContext || window.webkitAudioContext)();
+    const t = AC.currentTime, osc = AC.createOscillator(), g = AC.createGain();
+    osc.type = type || 'square'; osc.frequency.setValueAtTime(freq, t);
+    if (slide) osc.frequency.exponentialRampToValueAtTime(Math.max(30, freq + slide), t + dur);
+    g.gain.setValueAtTime(vol || 0.05, t);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    osc.connect(g); g.connect(AC.destination);
+    osc.start(t); osc.stop(t + dur);
+  } catch (e) {}
+}
+const SFX = {
+  jump() { beep(300, 0.14, 'sine', 0.05, 260); },
+  land() { beep(140, 0.07, 'sine', 0.035, -60); },
+  slash() { beep(880, 0.1, 'sawtooth', 0.035, -520); },
+  kill() { beep(190, 0.16, 'square', 0.05, -110); },
+  deflect() { beep(1240, 0.09, 'square', 0.045, 300); },
+  dodge() { beep(520, 0.16, 'sine', 0.04, -300); },
+  block() { beep(700, 0.1, 'square', 0.04, -200); },
+  warn() { beep(196, 0.3, 'sawtooth', 0.05, 0); setTimeout(() => beep(196, 0.3, 'sawtooth', 0.05, 0), 180); },
+  overdrive() { beep(440, 0.4, 'sawtooth', 0.05, 660); },
+  perfect() { beep(990, 0.12, 'sine', 0.05, 220); setTimeout(() => beep(1320, 0.16, 'sine', 0.045, 110), 70); },
+  death() { beep(320, 0.6, 'sawtooth', 0.06, -280); }
+};
+
+// ---------- records ----------
+function loadRecords() {
+  try { return JSON.parse(localStorage.getItem('haloRecords') || '{}'); } catch (e) { return {}; }
+}
+function saveRecords(patch) {
+  try { localStorage.setItem('haloRecords', JSON.stringify(Object.assign(loadRecords(), patch))); } catch (e) {}
+}
+
+// ============================================================
+// STATE
+// ============================================================
+let S = null;
+function newHalo() {
+  return {
+    x: HALO_X, y: GROUND_Y, vy: 0, grounded: true,
+    runTime: 0, facing: 1,
+    charges: CONFIG.startCharges, chargeT: 0,
+    attackT: 0, recoverT: 0, landT: 0, parryT: 0,
+    dodgeT: 0, dodgeCd: 0, shieldT: 0, blockCd: 0, protectT: 0,
+    jumpBufferT: 0, stepSide: 0,
+    jumpsUsed: 0, dodgeCharges: 1, dodgeRefillT: 0,
+    dodgeStartT: -9, shieldStartT: -9, hopCutT: 0, slashAlt: false,
+    slamming: false, fireCd: 0, fireT: 0, jumpHeld: false,
+    blockRelT: 0, strideT: 0, throwT: 0, throwSpawnT: 0, dblT: 0,
+    slamT: 0, slamImpactT: 0, chainPose: 1,
+    parryStar: false, counterT: 0, finishT: 0, airFinishT: 0,
+    slamFromX: HALO_X, returnBoostT: 0,
+    walkCutT: 0, walkCutIdx: 0, walkInT: 0, walkOutT: 0, walkPhase: 0,
+    slideT: 0, slideCd: 0
+  };
+}
+function newState(mode) {
+  return {
+    mode: mode || 'title', // title | playing | overdrive-charge | overdrive | gameover
+    time: 0, distance: 0, score: 0, scroll: 0,
+    kills: 0, combo: 0, bestCombo: 0, odKills: 0, odCount: 0,
+    elapsed: 0, comboT: 0, comboAt: 0, perfectCd: 0, perfectFlashT: 0, banner: null,
+    unlocks: { jump: false, dodge: false },
+    loadT: 0, newRecord: false,
+    sceneName: null, scenePrev: null, sceneFade: 1, boltT: 3.5, fx: [],
+    lockT: 1.2, lockTarget: null, lockAnim: 0, crackT: 0, bootT: 0, scanT: 0,
+    walkT: 0, walkCd: 0, walkKills: 0, introWalkT: 0, stage: 0,
+    pair: null, // the live paired-choreography encounter (Snap V2)
+    lab: null,  // the animation lab state, when open
+    halo: newHalo(),
+    enemies: [], projectiles: [], shots: [], particles: [], floaters: [], ripples: [], arcs: [], flashes: [],
+    afterimages: [], ribbon: [], dying: [],
+    spawnT: 1.1, skySpawnT: 8, skyActive: 0,
+    pursuit: null, pursuitTimer: 55,
+    nextMilestoneIdx: 0, odFrom: 0, odTo: 0, odChargeT: 0,
+    slowmoT: 0, hitStop: 0, shake: 0, shakeY: 0, flashT: 0, zoom: 1,
+    gust: 0, gustT: 6,
+    envName: ENVS[0].name, envFlashT: 0, lastEnv: ENVS[0].name,
+    deathCause: null, devUsed: false, paused: false,
+    stats: { roninEncounters: 0, roninKills: 0, rearCounters: 0, pursuitsSurvived: 0, odExecutions: 0 }
+  };
+}
+S = newState('loading');
+
+// ---------- fx helpers ----------
+function burst(x, y, color, n, spd) {
+  for (let i = 0; i < n; i++) {
+    const a = Math.random() * Math.PI * 2, v = (0.3 + Math.random() * 0.7) * (spd || 160);
+    S.particles.push({ x, y, vx: Math.cos(a) * v, vy: Math.sin(a) * v - 30, life: 0.5 + Math.random() * 0.3, max: 0.8, color, size: 2 + Math.random() * 2.4 });
+  }
+}
+function dust(x, y, n) {
+  for (let i = 0; i < (n || 5); i++)
+    S.particles.push({ x: x + (Math.random() - 0.5) * 22, y: y - 1, vx: -40 - Math.random() * 90, vy: -14 - Math.random() * 36, life: 0.34 + Math.random() * 0.2, max: 0.55, color: '#cbb7d9', size: 2 + Math.random() * 2.6 });
+}
+function ripple(x, y, color) { S.ripples.push({ x, y, r: 8, life: 0.35, color }); }
+function floater(x, y, text, color) { S.floaters.push({ x, y, text, color, life: 1 }); }
+function disintegrate(e, byOverdrive) {
+  burst(e.x, e.y - 34, '#ff4757', 14, 210);
+  burst(e.x, e.y - 34, '#f1f2f6', 6, 140);
+  spawnFx(FX.impact, e.x, e.y - 42, 0.16, 62, 1.5); // the strike flash (pack 4)
+  S.arcs.push({ x: e.x, y: e.y - 36, t: 0, max: 0.22, ang: (S.kills % 2 ? -0.7 : 0.5) });
+  S.flashes.push({ x: e.x, y: e.y - 34, t: 0.1, max: 0.1 });
+  S.kills++;
+  if (byOverdrive) S.odKills++;
+  const pts = 100 + Math.min(S.combo, 20) * 5;
+  S.score += pts;
+  S.combo++; S.bestCombo = Math.max(S.bestCombo, S.combo); S.comboAt = S.time;
+  S.comboT = CONFIG.comboWindow;
+  floater(e.x, e.y - 82, '+' + pts, byOverdrive ? '#ff6b81' : '#ffe14d');
+  SFX.kill();
+}
+// ---------- sprite FX (pack 4) — one-shot effect billboards ----------
+function spawnFx(img, x, y, max, size, grow) {
+  if (!img) return;
+  S.fx.push({ img, x, y, t: 0, max: max || 0.25, size: size || 80, grow: grow || 1, rot: Math.random() * 0.6 - 0.3 });
+}
+function updateFx(dt) {
+  for (const f of S.fx) f.t += dt;
+  S.fx = S.fx.filter(f => f.t < f.max);
+}
+function drawFx() {
+  for (const f of S.fx) {
+    if (!f.img.complete || !f.img.naturalWidth) continue;
+    const p = f.t / f.max;
+    const sz = f.size * (1 + (f.grow - 1) * p);
+    ctx.save();
+    ctx.globalAlpha = Math.max(0, 1 - p * p);
+    ctx.translate(f.x, f.y); ctx.rotate(f.rot * p);
+    ctx.drawImage(f.img, -sz / 2, -sz / 2, sz, sz);
+    ctx.restore();
+  }
+}
+// the victim film — disintegrate() above does the scoring; this plays the body
+function startDeath(e, routeName) {
+  S.dying.push({ route: DEATH_ROUTES[routeName] || DEATH_ROUTES.cut, t: 0, x: e.x, y: e.y, sky: !!e.sky, od: S.mode === 'overdrive' });
+}
+function updateDying(dt, scroll) {
+  for (const d of S.dying) {
+    const total = d.route.length * (d.od ? 0.085 : 0.115);
+    d.t += dt; if (!d.sky) d.x -= scroll * dt;
+    if (d.t >= total && !d.sharded) { d.sharded = true; spawnFx(FX.shards, d.x, (d.sky ? d.y + 46 : d.y) - 52, 0.3, 88, 1.5); } // dissolution shards as the body gives out
+  }
+  S.dying = S.dying.filter(d => d.t < d.route.length * (d.od ? 0.085 : 0.115) + 0.02);
+}
+function drawDying() {
+  for (const d of S.dying) {
+    const fd = d.od ? 0.085 : 0.115;
+    const idx = Math.min(d.route.length - 1, Math.floor(d.t / fd));
+    const img = VICTIM[d.route[idx]];
+    if (!img || !img.complete || !img.naturalWidth) continue;
+    const prog = d.t / (d.route.length * fd);
+    const launched = d.route[idx] === 'n2' || d.route[idx] === 't2';
+    const arc = launched ? -Math.sin(prog * Math.PI) * 30 : 0; // launched bodies ride a short arc down
+    const th = d.sky ? 116 : 122;
+    const dw = th * img.naturalWidth / img.naturalHeight;
+    const bottom = d.sky ? d.y + 46 : d.y;
+    ctx.save();
+    if (idx === d.route.length - 1) ctx.globalAlpha = Math.max(0, 1 - (d.t - idx * fd) / fd * 0.65);
+    ctx.drawImage(img, d.x - dw * 0.5, bottom + arc - th, dw, th);
+    ctx.restore();
+  }
+}
+function creditRecharge(seconds) { // near misses + deflections feed the blade
+  const h = S.halo;
+  if (h.charges < CONFIG.maxCharges) h.chargeT += seconds;
+}
+function triggerPerfect() { // a move timed to the last instant — the game breathes
+  if (S.perfectCd > 0) return;
+  S.perfectCd = 1.1;
+  S.slowmoT = Math.max(S.slowmoT, 0.85);
+  S.perfectFlashT = 0.5;
+  S.combo++; S.bestCombo = Math.max(S.bestCombo, S.combo); S.comboAt = S.time;
+  S.comboT = CONFIG.comboWindow;
+  creditRecharge(2);
+  floater(S.halo.x + 18, S.halo.y - 126, 'PERFECT!', '#aef7ff');
+  beep(1560, 0.12, 'square', 0.04, 240);
+}
+
+// ============================================================
+// INPUT — four buttons: JUMP / DROP / DODGE / BLOCK
+// ============================================================
+const BTNS = { // split by thumb, the way phones are held (Will): movement left, actions right
+  up:    { x: 78,      y: H - 150, r: 40, label: 'JUMP' },
+  down:  { x: 78,      y: H - 56,  r: 40, label: 'SLAM' },
+  slide: { x: 174,     y: H - 56,  r: 40, label: 'SLIDE' },
+  fire:  { x: W - 78,  y: H - 56,  r: 40, label: 'FIRE' },
+  dodge: { x: W - 78,  y: H - 150, r: 40, label: 'DODGE' },
+  block: { x: W - 174, y: H - 56,  r: 40, label: 'BLOCK' }
+};
+const SOUND_BTN = { x: 8, y: 64, w: 40, h: 30 };
+const PAUSE_BTN = { x: W - 48, y: 8, w: 40, h: 30 };
+function inBtn(b, x, y) { return Math.hypot(x - b.x, y - b.y) <= b.r + 8; }
+function inRect(b, x, y) { return x >= b.x && x <= b.x + b.w && y >= b.y && y <= b.y + b.h; }
+
+function pressJump() {
+  const h = S.halo;
+  if (S.mode !== 'playing' && S.mode !== 'overdrive') return;
+  inputVsPair();
+  exitWalk(); // the player's own input is the only thing that ends the Walk early
+  if (h.slideT > 0) soloGo('Cancel slide to jump'); // the authored connector (Snap V2)
+  h.slideT = 0; // leap straight out of a slide
+  h.jumpHeld = true; // HOLD to float — release to fall. Tap = short hop, hold = long hang.
+  if (!h.grounded && S.unlocks.jump && h.jumpsUsed < 2) {
+    // DOUBLE JUMP — a spinning second leap, ring and ghosts in her wake
+    soloGo('Double jump');
+    h.jumpsUsed = 2;
+    h.vy = -840;
+    h.dblT = 0.34;
+    S.arcs.push({ x: h.x + 6, y: h.y - 52, t: 0, max: 0.3, ang: 0.2 });
+    for (let i = 0; i < 3; i++) S.afterimages.push({ x: h.x - i * 10, y: h.y + i * 8, t: 0.3 - i * 0.06, tint: 'blue', attack: false, facing: 1 });
+    dust(h.x + 4, h.y + 6, 5);
+    floater(h.x + 10, h.y - 118, 'DOUBLE JUMP', '#7df9ff');
+    SFX.jump();
+    return;
+  }
+  h.jumpBufferT = 0.12; // buffered: fires the instant she lands
+}
+function releaseJump() {
+  const h = S.halo;
+  h.jumpHeld = false;
+  if (!h.grounded && h.vy < -380) h.vy = -380; // let go early = cut the rise, come down on your terms
+}
+function pressDrop() {
+  const h = S.halo;
+  if (!h.grounded) { soloGo('Cancel float to slam'); h.vy = Math.max(h.vy, CONFIG.fastFall); h.slamming = true; h.slamT = 0; h.slamFromX = h.x; } // a pressed slam — landing on a head kills, landing alone never does
+  else startSlide(); // DOWN on the ground is the slide — under stars, under enemies
+}
+function startSlide() {
+  const h = S.halo;
+  if ((S.mode !== 'playing' && S.mode !== 'overdrive') || !h.grounded || h.slideCd > 0 || h.slideT > 0) return;
+  exitWalk();
+  h.slideT = 0.55; h.slideCd = 0.95;
+  SFX.dodge();
+}
+function spawnShot() { // leaves her fingertips at the release frame
+  const h = S.halo;
+  S.shots.push({ x: h.x + 46, y: h.y - 62, vx: 680, spin: 0, dead: false });
+  beep(1180, 0.08, 'square', 0.03, -420);
+}
+function fireProjectile() {
+  const h = S.halo;
+  if ((S.mode !== 'playing' && S.mode !== 'overdrive') || h.fireCd > 0) return;
+  inputVsPair();
+  soloGo('Throw'); // the authored throw beats (Snap V2)
+  h.fireCd = 0.42; h.throwT = 0.24; h.throwSpawnT = 0.10; // windup, then release
+}
+// ============================================================
+// THE WALK (pack 5) — her signature special. At combo x15 she stops
+// running. The world does not slow down; enemies sprint at her and
+// she walks through them, one cut each, never breaking stride.
+// Ends at 6 kills or 7 seconds — or the instant the player moves.
+// ============================================================
+function enterWalk() {
+  const h = S.halo;
+  S.walkT = 7; S.walkKills = 0;
+  S.combo = 0; S.comboT = 0; // the chain cashes in
+  h.walkInT = 0.38; h.walkCutT = 0; h.walkCutIdx = 0;
+  S.bootT = Math.max(S.bootT, 0.8); S.scanT = Math.max(S.scanT, 1.0); // her scanner flares
+  S.slowmoT = Math.max(S.slowmoT, 0.3);
+  floater(h.x + 70, h.y - 158, 'THE WALK', '#ffd166');
+  SFX.perfect();
+}
+function exitWalk() {
+  if (S.walkT <= 0) return;
+  S.walkT = 0; S.walkCd = 18;
+  S.halo.walkInT = 0;
+  S.halo.walkOutT = 0.3; // WO-01 — she bursts back into the sprint
+}
+// ============================================================
+// PAIRED CHOREOGRAPHY (Snap V2) — when an encounter resolves
+// against a Duelist, Halo and the enemy stop animating
+// independently and sample ONE authored timeline (pairs.json):
+// beats 1-3 are the approach the live game already played,
+// beat 4 (index 3) is the commitment, beat 5 (index 4) is the
+// SNAP — the shared key pose, held for its authored ms — and
+// beats 6-8 are follow-through and recovery. The game's own
+// collision code decides the outcome FIRST (it stays
+// authoritative); the pair only choreographs it, and the
+// outcome lands exactly once, at the snap. A legal input
+// before the snap cancels the pair and discards the pending
+// outcome; after the snap, confirmed outcomes stand.
+// ============================================================
+function pairSpeed() { // approach + recovery speed up with the game; the snap never does
+  return Math.max(1, Math.min(1.6, 0.9 + S.elapsed / 60));
+}
+function startPair(name, enemy, outcome) {
+  if (S.pair || !ROUTES[name] || !enemy || enemy.dead) return false;
+  S.pair = { name, route: ROUTES[name], beat: 3, t: 0, enemy, outcome, resolved: false, solo: false };
+  enemy.paired = true;
+  return true;
+}
+function startSoloPair(name) {
+  if (S.pair || !ROUTES[name]) return false;
+  S.pair = { name, route: ROUTES[name], beat: 0, t: 0, enemy: null, outcome: 'pose', resolved: true, solo: true };
+  return true;
+}
+function soloGo(name) { // a fresh solo move replaces the current solo track — never a live encounter
+  if (S.pair && S.pair.solo) cancelPair();
+  return startSoloPair(name);
+}
+function inputVsPair() { // spec: a legal input interrupts a pair — pending outcomes are discarded, confirmed ones stand
+  if (S.pair && !S.pair.solo && !S.pair.resolved) cancelPair();
+}
+function cancelPair() {
+  const p = S.pair;
+  if (!p) return;
+  if (p.enemy) p.enemy.paired = false;
+  S.pair = null; // pending outcome discarded; confirmed ones already landed
+}
+function pairFrame() { return S.pair ? S.pair.route.f[Math.min(S.pair.beat, 7)] : null; }
+function resolvePair() {
+  const p = S.pair, e = p.enemy, h = S.halo;
+  p.resolved = true;
+  const rt = p.route;
+  if (rt.hit) { // sparks live exactly at the authored contact point
+    const hx = h.x + rt.hit[0] * GS, hy = h.y + rt.hit[1] * GS;
+    spawnFx(FX.impact, hx, hy, 0.22, 92, 1.1);
+    burst(hx, hy, '#ffd9a0', 5, 190);
+    if (p.name === 'Slam') S.shakeY = 7; // heavy: the camera dips with her (Snap V2 §10)
+    else S.shake = Math.max(S.shake, p.outcome === 'parry' ? 3.5 : 2.5);
+  }
+  if (!e) return;
+  if (p.outcome === 'kill' || p.outcome === 'walkkill') {
+    const route = p.name === 'Slam' ? 'slam' : (p.name === 'Air attack' ? 'sky' : (e.sky ? 'sky' : 'cut'));
+    e.dead = true; e.paired = false;
+    disintegrate(e, S.mode === 'overdrive');
+    startDeath(e, route);
+    if (p.outcome === 'walkkill') { S.walkKills++; S.slowmoT = Math.max(S.slowmoT, 0.16); if (S.walkKills >= 6) exitWalk(); }
+  } else if (p.outcome === 'block' || p.outcome === 'parry') {
+    e.recoilT = 0.55; // he staggers back out of the recovery beats
+    h.parryT = 0.15; creditRecharge(1);
+    if (p.outcome === 'parry') triggerPerfect();
+    SFX.deflect();
+  } else if (p.outcome === 'miss') {
+    if (!e.nearMissed) { e.nearMissed = true; creditRecharge(1); floater(e.x, e.y - 104, p.name === 'Slide' ? 'SLIPPED BY' : 'NEAR MISS', '#7df9ff'); }
+  } else if (p.outcome === 'ronin') {
+    roninDefeated(true);
+  }
+}
+function updatePair(dt) {
+  const p = S.pair;
+  if (!p) return;
+  const h = S.halo;
+  p.t += dt * 1000;
+  const spd = pairSpeed();
+  let dur = p.route.f[Math.min(p.beat, 7)][5] / (p.beat === 4 ? 1 : spd);
+  while (p.t >= dur) {
+    p.t -= dur;
+    p.beat++;
+    if (p.beat === 4 && !p.resolved) resolvePair();
+    if (p.beat > 7) { // release both tracks
+      if (p.enemy) p.enemy.paired = false;
+      S.pair = null;
+      return;
+    }
+    dur = p.route.f[Math.min(p.beat, 7)][5] / (p.beat === 4 ? 1 : spd);
+  }
+  const e = p.enemy;
+  if (e && !e.dead) { // ease only small spacing errors into the authored gap — feet stay planted, no warping
+    const f = p.route.f[Math.min(p.beat, 7)];
+    const targetX = h.x + f[2] * GS;
+    const dx = targetX - e.x;
+    const stepMax = 300 * dt;
+    e.x += Math.max(-stepMax, Math.min(stepMax, dx));
+    e.y = GROUND_Y - (f[4] || 0) * GS;
+  }
+}
+function drawPairHalo() {
+  const p = S.pair, f = pairFrame();
+  if (!f || !f[0]) return false;
+  const img = LAB[f[0]];
+  if (!img || !img.complete || !img.naturalWidth) return false;
+  const h = S.halo;
+  return drawPose(img, 0.5, h.x, h.y - (f[3] || 0) * GS, 134, {});
+}
+function pairEnemyImg(id) {
+  if (!id) return null;
+  if (id.charAt(0) === 'E') return EDUEL[id];
+  return VICTIM[id.toLowerCase()];
+}
+// ============================================================
+// THE ANIMATION LAB (Snap V2, section 16) — a private testing
+// stage: every route, both actors together, replayable at
+// 0.25x / 0.5x / 1x / 1.5x, frame-steppable, with the authored
+// contact point marked. Open it with L on the title screen.
+// ============================================================
+const LAB_ROUTES = Object.keys(ROUTES);
+function enterLab() {
+  S.mode = 'lab';
+  S.lab = { idx: 0, beat: 0, t: 0, speed: 1, playing: true };
+  S.halo.y = GROUND_Y; S.halo.grounded = true;
+}
+function exitLab() { S.pair = null; S = newState('title'); }
+function labRoute() { return ROUTES[LAB_ROUTES[S.lab.idx]]; }
+function updateLab(dt) {
+  const L = S.lab;
+  if (!L) return;
+  const route = labRoute();
+  if (L.playing) {
+    L.t += dt * 1000 * L.speed;
+    let dur = route.f[L.beat][5];
+    while (L.t >= dur) { L.t -= dur; L.beat = (L.beat + 1) % 8; dur = route.f[L.beat][5]; }
+  }
+  S.pair = { name: LAB_ROUTES[L.idx], route, beat: L.beat, t: 0, enemy: null, outcome: 'pose', resolved: true, solo: true };
+}
+function labKey(c) {
+  const L = S.lab;
+  if (!L) return;
+  if (c === 'Escape') { exitLab(); return; }
+  if (c === 'ArrowDown') { L.idx = (L.idx + 1) % LAB_ROUTES.length; L.beat = 0; L.t = 0; }
+  else if (c === 'ArrowUp') { L.idx = (L.idx + LAB_ROUTES.length - 1) % LAB_ROUTES.length; L.beat = 0; L.t = 0; }
+  else if (c === 'Space') L.playing = !L.playing;
+  else if (c === 'Digit1') L.speed = 0.25;
+  else if (c === 'Digit2') L.speed = 0.5;
+  else if (c === 'Digit3') L.speed = 1;
+  else if (c === 'Digit4') L.speed = 1.5;
+  else if (c === 'Comma') { L.playing = false; L.beat = (L.beat + 7) % 8; }
+  else if (c === 'Period') { L.playing = false; L.beat = (L.beat + 1) % 8; }
+  else if (c === 'KeyR') { L.beat = 0; L.t = 0; }
+}
+function drawLabStage() {
+  const L = S.lab, h = S.halo;
+  if (!L) return;
+  const route = labRoute(), f = route.f[L.beat];
+  drawHalo();
+  const img = pairEnemyImg(f[1]);
+  if (img && img.complete && img.naturalWidth) {
+    drawPose(img, 0.5, h.x + f[2] * GS, GROUND_Y - (f[4] || 0) * GS, (f[1] && f[1].charAt(0) === 'E') ? 134 : 118, {});
+  }
+  if (route.hit) { // the authored contact point, marked
+    const hx = h.x + route.hit[0] * GS, hy = GROUND_Y + route.hit[1] * GS;
+    ctx.save();
+    ctx.strokeStyle = '#ff3b3b'; ctx.lineWidth = 1.6;
+    ctx.beginPath(); ctx.arc(hx, hy, 13, 0, 7); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(hx - 19, hy); ctx.lineTo(hx - 6, hy); ctx.moveTo(hx + 6, hy); ctx.lineTo(hx + 19, hy);
+    ctx.moveTo(hx, hy - 19); ctx.lineTo(hx, hy - 6); ctx.moveTo(hx, hy + 6); ctx.lineTo(hx, hy + 19); ctx.stroke();
+    ctx.restore();
+  }
+  ctx.save();
+  ctx.fillStyle = 'rgba(4,4,10,.78)'; ctx.fillRect(0, 0, W, 86);
+  ctx.fillStyle = '#ffd166'; ctx.font = '900 19px Arial'; ctx.textAlign = 'left';
+  ctx.fillText('LAB — ' + LAB_ROUTES[L.idx].toUpperCase(), 16, 30);
+  ctx.fillStyle = '#fff'; ctx.font = '700 13px Arial';
+  ctx.fillText('route ' + (L.idx + 1) + '/' + LAB_ROUTES.length + '   beat ' + (L.beat + 1) + '/8' + (L.beat === 4 ? '   ★ THE SNAP' : '') + '   ' + route.f[L.beat][5] + 'ms   speed ' + L.speed + 'x' + (L.playing ? '' : '   PAUSED'), 16, 52);
+  ctx.fillStyle = '#9fd8ff';
+  ctx.fillText('HALO ' + (f[0] || '—') + '      ENEMY ' + (f[1] || '—') + '      gap ' + f[2] + '      type ' + route.t, 16, 72);
+  ctx.fillStyle = 'rgba(4,4,10,.78)'; ctx.fillRect(0, H - 34, W, 34);
+  ctx.fillStyle = '#fff'; ctx.font = '700 12.5px Arial';
+  ctx.fillText('↑↓ route · SPACE play/pause · , . step beat · 1-4 speed · R restart · ESC exit · tap: top = next route, left = play/pause, right = speed', 16, H - 13);
+  ctx.restore();
+}
+function dodgeAbility() {
+  const h = S.halo;
+  if ((S.mode !== 'playing' && S.mode !== 'overdrive') || h.dodgeCharges <= 0) return;
+  inputVsPair();
+  exitWalk();
+  h.dodgeCharges--;
+  h.dodgeT = CONFIG.dodgeTime;
+  h.dodgeStartT = S.time;
+  spawnFx(FX.evade, h.x - 4, h.y - 52, 0.3, 114, 1.15); // the cyan evade arc
+  S.slowmoT = Math.max(S.slowmoT, 0.5);
+  for (let i = 0; i < 3; i++)
+    S.afterimages.push({ x: h.x - i * 14, y: h.y, t: 0.34 - i * 0.07, tint: 'blue', attack: false, facing: 1 });
+  SFX.dodge();
+}
+function shieldAbility() {
+  const h = S.halo;
+  if ((S.mode !== 'playing' && S.mode !== 'overdrive') || h.blockCd > 0) return;
+  inputVsPair();
+  if (h.attackT > 0) soloGo('Cancel slash to guard'); // the authored connector (Snap V2)
+  exitWalk();
+  h.shieldT = CONFIG.blockTime; h.blockCd = CONFIG.blockCd;
+  h.shieldStartT = S.time;
+  SFX.block();
+}
+function pressAction(a) {
+  if (S.mode === 'title' || S.mode === 'gameover') { startGame(); return; }
+  if (S.paused) { S.paused = false; return; }
+  if (a === 'up') pressJump();
+  else if (a === 'down') pressDrop();
+  else if (a === 'slide') startSlide();
+  else if (a === 'dodge') dodgeAbility();
+  else if (a === 'block') shieldAbility();
+  else if (a === 'fire') fireProjectile();
+}
+function canvasPos(ev) {
+  const r = canvas.getBoundingClientRect();
+  const cx = (ev.touches ? ev.touches[0].clientX : ev.clientX), cy = (ev.touches ? ev.touches[0].clientY : ev.clientY);
+  return { x: (cx - r.left) * W / r.width, y: (cy - r.top) * H / r.height };
+}
+function handlePress(x, y) {
+  if (S.mode === 'lab') {
+    const L = S.lab;
+    if (L) {
+      if (y < H * 0.45) { L.idx = (L.idx + 1) % LAB_ROUTES.length; L.beat = 0; L.t = 0; }
+      else if (x < W / 2) L.playing = !L.playing;
+      else { const spds = [0.25, 0.5, 1, 1.5]; L.speed = spds[(spds.indexOf(L.speed) + 1) % 4]; }
+    }
+    return;
+  }
+  if (inRect(SOUND_BTN, x, y)) {
+    soundOn = !soundOn;
+    try { localStorage.setItem('haloSound', soundOn ? '1' : '0'); } catch (e) {}
+    syncMusic();
+    return;
+  }
+  if (inRect(PAUSE_BTN, x, y) && (S.mode === 'playing' || S.mode === 'overdrive')) { S.paused = !S.paused; return; }
+  for (const k of ['up', 'down', 'slide', 'dodge', 'block', 'fire']) if (inBtn(BTNS[k], x, y)) { pressAction(k); return; }
+  if (S.mode === 'title') {
+    if (x >= W / 2 + 12 && x <= W / 2 + 190 && y >= 478 && y <= 516) { S.mode = 'howto'; return; }
+    startGame(); return;
+  }
+  if (S.mode === 'howto') { S.mode = 'title'; return; }
+  if (S.mode === 'gameover') {
+    if (x >= W / 2 - 190 && x <= W / 2 - 12 && y >= 470 && y <= 508) { S = newState('title'); return; }
+    startGame(); return;
+  }
+  else if (y < H * 0.5) pressJump(); // tap upper field = jump, lower = nothing (buttons live there)
+}
+canvas.addEventListener('touchstart', (ev) => {
+  ev.preventDefault();
+  for (const t of ev.changedTouches) {
+    const r = canvas.getBoundingClientRect();
+    handlePress((t.clientX - r.left) * W / r.width, (t.clientY - r.top) * H / r.height);
+  }
+}, { passive: false });
+canvas.addEventListener('mousedown', (ev) => { const p = canvasPos(ev); handlePress(p.x, p.y); });
+canvas.addEventListener('touchend', (ev) => {
+  for (const t of ev.changedTouches) {
+    const r = canvas.getBoundingClientRect();
+    if (inBtn(BTNS.up, (t.clientX - r.left) * W / r.width, (t.clientY - r.top) * H / r.height)) releaseJump();
+  }
+});
+window.addEventListener('mouseup', () => { if (S.halo.jumpHeld) releaseJump(); });
+window.addEventListener('keyup', (ev) => {
+  if (ev.code === 'KeyW' || ev.code === 'ArrowUp') releaseJump();
+});
+window.addEventListener('keydown', (ev) => {
+  if (ev.repeat) return;
+  const c = ev.code;
+  if (S.mode === 'howto') { if (c === 'Escape' || c === 'KeyH' || c === 'Enter' || c === 'Space') S.mode = 'title'; return; }
+  if (S.mode === 'lab') { labKey(c); return; }
+  if (c === 'KeyL' && S.mode === 'title') { enterLab(); return; }
+  if (c === 'KeyH' && S.mode === 'title') { S.mode = 'howto'; return; }
+  if (c === 'Escape' && S.mode === 'gameover') { S = newState('title'); return; }
+  if (c === 'Enter') {
+    if (S.mode === 'title' || S.mode === 'gameover') { startGame(); return; }
+    return;
+  }
+  if (c === 'Space') { // SPACEBAR — her projectile weapon
+    ev.preventDefault();
+    if (S.mode === 'title' || S.mode === 'gameover') { startGame(); return; }
+    if (S.paused) { S.paused = false; return; }
+    fireProjectile();
+    return;
+  }
+  if (c === 'Backquote') { document.getElementById('devbar').classList.toggle('open'); return; }
+  if (c === 'KeyP') { if (S.mode === 'playing' || S.mode === 'overdrive') S.paused = !S.paused; return; }
+  if (c === 'KeyM') { soundOn = !soundOn; try { localStorage.setItem('haloSound', soundOn ? '1' : '0'); } catch (e) {} syncMusic(); return; }
+  if (S.paused) { S.paused = false; return; }
+  // Will's desktop layout: W jump · S slam · A block · D dodge (arrows mirror)
+  if (c === 'KeyW' || c === 'ArrowUp') pressJump();
+  else if (c === 'KeyS' || c === 'ArrowDown') pressDrop();
+  else if (c === 'KeyA' || c === 'ArrowLeft' || c === 'ShiftLeft' || c === 'ShiftRight' || c === 'KeyL') shieldAbility();
+  else if (c === 'KeyD' || c === 'ArrowRight' || c === 'KeyK') dodgeAbility();
+});
+
+// ============================================================
+// HALO — run, jump, slash, recover
+// ============================================================
+function startJump() {
+  const h = S.halo;
+  h.grounded = false; h.vy = -CONFIG.jumpV; h.jumpBufferT = 0; h.jumpsUsed = 1;
+  dust(h.x + 4, GROUND_Y, 6);
+  soloGo('Jump'); // the authored launch beats (Snap V2)
+  SFX.jump();
+}
+function trySlash(target) {
+  const h = S.halo;
+  h.charges--; h.chargeT = 0;
+  h.attackT = CONFIG.attackTime; h.recoverT = CONFIG.recoverTime;
+  h.slashAlt = !h.slashAlt;
+  h.chainPose = S.combo >= 4 ? 3 : (S.combo >= 2 ? 2 : 1); // the deeper the chain, the bigger the technique
+  if (!target.sky && !h.grounded) h.vy = Math.min(h.vy, -80); // an air cut holds her up a beat — the chain floats
+  if (target.duelist && startPair(!h.grounded ? 'Air attack' : (h.chainPose >= 3 ? 'Triple finisher' : 'Ground attack'), target, 'kill')) {
+    SFX.slash();
+    return; // SNAP V2 — the kill lands at the snap (beat 5), never on first contact
+  }
+  target.dead = true;
+  disintegrate(target, S.mode === 'overdrive');
+  startDeath(target, target.sky ? (S.mode === 'overdrive' ? 'skyOD' : 'sky') : (h.slashAlt ? 'low' : 'cut'));
+  if (!target.sky && h.grounded && h.chainPose >= 3 && !S.enemies.some(e => !e.dead && !e.sky && Math.abs(e.x - target.x) < 280)) { h.finishT = 0.52; S.slowmoT = Math.max(S.slowmoT, 0.16); spawnFx(FX.burst, target.x, target.y - 52, 0.3, 124, 1.6); } // a clean deep-chain kill earns the sheath
+  if (!target.sky && !h.grounded && h.chainPose >= 2) h.airFinishT = 0.36;
+  SFX.slash();
+  if (S.mode === 'overdrive') S.stats.odExecutions += (target.sky ? 0 : 0); // OD kills counted via odKills
+}
+function updateHalo(dt) {
+  const h = S.halo;
+  const scroll = baseScroll(S.distance) * (S.mode === 'overdrive' ? CONFIG.odSpeed : 1);
+  // timers
+  h.attackT = Math.max(0, h.attackT - dt);
+  h.recoverT = Math.max(0, h.recoverT - dt);
+  h.landT = Math.max(0, h.landT - dt);
+  h.walkOutT = Math.max(0, h.walkOutT - dt);
+  h.slideT = Math.max(0, h.slideT - dt);
+  h.slideCd = Math.max(0, h.slideCd - dt);
+  if (h.slideT > 0 && h.grounded && Math.random() < 0.55) burst(h.x - 24, h.y - 3, '#8fb7ff', 1, 46); // slide dust
+  h.parryT = Math.max(0, h.parryT - dt);
+  const prevDodgeT = h.dodgeT;
+  h.dodgeT = Math.max(0, h.dodgeT - dt);
+  if (prevDodgeT > 0 && h.dodgeT <= 0 && h.grounded) soloGo('Dodge exit'); // the authored exit beats (Snap V2)
+  h.hopCutT = Math.max(0, h.hopCutT - dt);
+  h.fireCd = Math.max(0, h.fireCd - dt);
+  h.fireT = Math.max(0, h.fireT - dt);
+  h.throwT = Math.max(0, h.throwT - dt);
+  if (h.throwSpawnT > 0) { h.throwSpawnT -= dt; if (h.throwSpawnT <= 0) spawnShot(); }
+  h.blockRelT = Math.max(0, h.blockRelT - dt);
+  h.strideT = Math.max(0, h.strideT - dt);
+  h.dblT = Math.max(0, h.dblT - dt);
+  h.counterT = Math.max(0, h.counterT - dt);
+  h.finishT = Math.max(0, h.finishT - dt);
+  h.airFinishT = Math.max(0, h.airFinishT - dt);
+  h.slamImpactT = Math.max(0, h.slamImpactT - dt);
+  if (h.slamming) h.slamT += dt;
+  // dodge charges refill one at a time (two once DOUBLE DODGE unlocks)
+  const dodgeMax = S.unlocks.dodge ? 2 : 1, refillTime = S.unlocks.dodge ? 4 : CONFIG.dodgeCd;
+  if (h.dodgeCharges < dodgeMax) {
+    h.dodgeRefillT += dt;
+    if (h.dodgeRefillT >= refillTime) { h.dodgeCharges++; h.dodgeRefillT = 0; }
+    h.dodgeCd = Math.max(0, refillTime - h.dodgeRefillT);
+  } else h.dodgeCd = 0;
+  const prevShield = h.shieldT;
+  h.shieldT = Math.max(0, h.shieldT - dt);
+  if (prevShield > 0 && h.shieldT <= 0) h.blockRelT = 0.15; // guard opens into the release frame
+  h.blockCd = Math.max(0, h.blockCd - dt);
+  h.protectT = Math.max(0, h.protectT - dt);
+  h.jumpBufferT = Math.max(0, h.jumpBufferT - dt);
+  // sword recharge — only while she is NOT attacking
+  if (h.charges < CONFIG.maxCharges && h.attackT <= 0) {
+    h.chargeT += dt;
+    if (h.chargeT >= CONFIG.swordRecharge) { h.charges++; h.chargeT = 0; }
+  } else if (h.attackT > 0) h.chargeT = 0;
+  // movement: grounded she runs in place; airborne is pure physics
+  if (h.grounded) {
+    h.runTime += dt * (0.9 + speedMultiplier(S.distance) * 0.55);
+    h.y = GROUND_Y;
+    // footfall dust on the contact frames
+    const cyc = Math.floor(h.runTime * 9) % 6;
+    if (cyc !== h.stepSide && (cyc === 0 || cyc === 3)) { h.stepSide = cyc; if (S.mode === 'playing' || S.mode === 'overdrive') dust(h.x - 6, GROUND_Y, 2); }
+    if (h.jumpBufferT > 0) startJump();
+  } else {
+    // variable gravity: holding jump floats the rise and softens the fall
+    let g = CONFIG.gravity;
+    if (h.jumpHeld) g *= h.vy < 0 ? 0.5 : 0.78;
+    if (h.jumpHeld && Math.abs(h.vy) < 90 && !S.pair) startSoloPair('Float'); // the authored apex beats (Snap V2)
+    h.vy += g * dt;
+    h.y += h.vy * dt;
+    if (h.slamming && h.x - h.slamFromX < 120) h.x += 150 * dt; // the lunge is capped — she never drifts down the path
+    if (h.y >= GROUND_Y) {
+      h.y = GROUND_Y; h.grounded = true; h.vy = 0; h.jumpsUsed = 0;
+      const wasSlam = h.slamming;
+      if (wasSlam) { // a pressed slam hitting earth shakes the path
+        h.slamming = false;
+        S.shake = Math.max(S.shake, 3.5);
+        ripple(h.x + 6, GROUND_Y + 2, '#ffd166');
+        dust(h.x + 4, GROUND_Y, 12);
+      }
+      h.landT = 0.13;
+      if (!wasSlam) soloGo('Landing'); // the authored touchdown beats (Snap V2)
+      if (wasSlam) { h.slamImpactT = 0.40; h.strideT = 0.67; h.returnBoostT = 0.7; spawnFx(FX.slamfx, h.x + 12, GROUND_Y - 8, 0.32, 140, 2.4); } // impact frame, the pull, rebound, stride out — and she takes her line back
+      else h.strideT = 0.27; // touchdown crouch, then the stride frame carries her back into the run
+      dust(h.x + 4, GROUND_Y, 7);
+      ripple(h.x + 6, GROUND_Y + 2, '#7df9ff');
+      SFX.land();
+      if (h.jumpBufferT > 0) startJump();
+    }
+  }
+  // ANCHOR RETURN — a slam lunge is a loan, not a move: she eases back to
+  // her line at HALO_X, fast right after a slam, gentle otherwise.
+  if (!h.slamming && Math.abs(h.x - HALO_X) > 0.5)
+    h.x += (HALO_X - h.x) * Math.min(1, dt * (h.returnBoostT > 0 ? 7 : 2.4));
+  h.returnBoostT = Math.max(0, h.returnBoostT - dt);
+  // AUTOMATIC SWORD — the first enemy inside her arc dies, on the
+  // ground or in the air, whenever a charge is ready and she is not
+  // mid-recovery. Recovery is the price of a swing. And it NEVER cuts an
+  // animation off: finishers, counters, slam impacts, landings and throws
+  // play out fully — only the player's own input interrupts (Will).
+  // the WALK stage — the first 10 seconds of every run, she walks
+  if (S.elapsed < 10 && h.grounded && S.walkT <= 0) h.walkPhase += dt * 4.4;
+  // THE WALK — while it lasts, the sword logic changes: no charges, no
+  // combo ladder, no hurry. Whatever reaches her arc dies mid-stride.
+  if (S.walkT > 0) {
+    h.walkInT = Math.max(0, h.walkInT - dt);
+    if (h.walkCutT > 0) { h.walkCutT -= dt; if (h.walkCutT <= 0) h.walkCutIdx = (h.walkCutIdx + 1) % 4; }
+    S.walkT -= dt;
+    if (S.walkT <= 0 || S.walkKills >= 6) { S.walkT = 0; S.walkCd = 18; h.walkOutT = 0.3; }
+    else if (h.grounded && h.walkInT <= 0 && h.walkCutT <= 0.05) h.walkPhase += dt * 4.4;
+    if (S.walkT > 0 && h.walkInT <= 0 && h.walkCutT <= 0) {
+      for (const e of S.enemies) {
+        if (e.dead || e.sky) continue;
+        const dx = e.x - h.x, dy = Math.abs((e.y - 46) - (h.y - 54));
+        if (dx > 10 && dx < 150 && dy < 108) {
+          if (e.duelist && startPair('The Walk', e, 'walkkill')) { h.walkCutT = 0.30; break; } // SNAP V2 — she walks, he falls at the snap
+          e.dead = true;
+          h.walkCutT = 0.30;
+          S.walkKills++;
+          const cut = h.walkCutIdx;
+          disintegrate(e, cut % 2 === 0);
+          startDeath(e, cut % 2 === 0 ? 'cut' : 'low');
+          S.slowmoT = Math.max(S.slowmoT, 0.16); // every elimination breathes
+          spawnFx(FX.slash, e.x - 16, e.y - 52, 0.2, 138, 1.25); // the trail hangs in the air
+          break;
+        }
+      }
+    }
+  }
+  if (S.walkT <= 0 && h.attackT <= 0 && h.recoverT <= 0 && h.shieldT <= 0 && h.dodgeT <= 0 && h.slideT <= 0 &&
+      h.finishT <= 0 && h.counterT <= 0 && h.slamImpactT <= 0 && h.landT <= 0 && h.throwT <= 0) { // no cutting mid-slide — a slide is a committed slip-under (Will)
+    const inOD = S.mode === 'overdrive';
+    if (inOD || h.charges > 0) {
+      for (const e of S.enemies) {
+        if (e.dead || e.sky) continue;
+        const dx = e.x - h.x;
+        if (dx > 30 && dx < CONFIG.slashRange && Math.abs(e.y - h.y) < 108) {
+          if (!inOD) { trySlash(e); } else { e.dead = true; disintegrate(e, true); startDeath(e, 'cut'); h.attackT = 0.14; h.recoverT = 0.1; SFX.slash(); }
+          break;
+        }
+      }
+    }
+  }
+  return scroll;
+}
+
+// ============================================================
+// ENEMIES — runners charge her, throwers keep their distance
+// ============================================================
+function spawnEnemy() {
+  const d = S.distance;
+  const thrower = Math.random() < 0.24 && d > 260;
+  const duelist = !thrower && d > 200 && Math.random() < 0.38; // the Duelist — paired-choreography encounters (Snap V2)
+  const e = {
+    x: W + 70, y: GROUND_Y, lane: 1, dead: false,
+    thrower, aiming: false, aimT: 0, throwT: 1.6 + Math.random() * 1.4,
+    runPhase: Math.random() * 6, runSpeed: 105 + Math.random() * 55,
+    parkX: 620 + Math.random() * 150, sky: false, nearMissed: false,
+    duelist, paired: false, recoilT: 0, confusedT: 0
+  };
+  S.enemies.push(e);
+}
+function spawnStar(fromE) {
+  S.projectiles.push({
+    x: fromE.x - 34, y: GROUND_Y - 56, vx: -(390 + baseScroll(S.distance) * 0.25),
+    vy: 0, spin: 0, dead: false, reflected: false, nearMissed: false, fromE
+  });
+  beep(990, 0.07, 'square', 0.025, -300);
+}
+function loseHeart(cause) {
+  if (S.mode === 'overdrive' || S.mode === 'overdrive-charge') return;
+  const h = S.halo;
+  if (h.protectT > 0 || h.dodgeT > 0) return;
+  S.deathCause = cause;
+  S.mode = 'gameover';
+  S.crackT = 0.4; // the scanner cracks on death — and only on death
+  S.flashT = 0.5; S.shake = 9;
+  burst(h.x + 10, h.y - 50, '#ff4757', 26, 260);
+  burst(h.x + 10, h.y - 50, '#7df9ff', 14, 200);
+  SFX.death();
+  if (!S.devUsed) {
+    const rec = loadRecords();
+    S.newRecord = Math.floor(S.distance) > (rec.bestDistance || 0) && S.distance > 50;
+    saveRecords({
+      bestDistance: Math.max(rec.bestDistance || 0, Math.floor(S.distance)),
+      bestScore: Math.max(rec.bestScore || 0, S.score),
+      roninKills: (rec.roninKills || 0) + S.stats.roninKills
+    });
+  }
+}
+function updateEnemies(dt, scroll) {
+  const h = S.halo;
+  // spawn pacing tightens with distance
+  S.spawnT -= dt;
+  const interval = Math.max(0.62, 1.35 - S.distance / 2600);
+  if (S.spawnT <= 0 && S.mode === 'playing') { spawnEnemy(); S.spawnT = interval * (0.75 + Math.random() * 0.5); }
+  for (const e of S.enemies) {
+    if (e.dead || e.sky) continue;
+    if (e.paired) continue; // SNAP V2 — the pair owns him until it releases
+    e.runPhase += dt * 11;
+    if (e.recoilT > 0) { // staggered back by a block — he gives ground, then re-engages
+      e.recoilT -= dt;
+      e.x += 130 * dt;
+      if (e.x > W + 60) { e.dead = true; }
+      continue;
+    }
+    if (e.confusedT > 0) { // she slid under him — he just stands there, lost (Will)
+      e.confusedT -= dt;
+      e.x -= scroll * dt; // the world carries him off
+      if (e.x < -80) e.dead = true;
+      continue;
+    }
+    if (e.thrower) {
+      if (e.x > e.parkX) e.x -= (scroll * 0.92 + 30) * dt; // runs in, then parks
+      else {
+        e.runPhase += dt * 2; // idle shift while parked
+        e.throwT -= dt;
+        e.aiming = e.throwT < 0.65 && e.throwT > 0;
+        if (e.throwT <= 0) { spawnStar(e); e.throwT = 2.3 + Math.random() * 0.7; e.aiming = false; }
+      }
+    } else {
+      e.x -= (scroll + e.runSpeed) * dt; // he runs AT her while the world flows
+    }
+    if (e.x < -80) { e.dead = true; continue; }
+    // contact with Halo
+    const dx = e.x - h.x;
+    // THE SLAM — only a pressed DOWN fall kills from above; a plain landing never does
+    if (h.slamming && !h.grounded && h.vy > 300 && (e.y - h.y) > 24 && (e.y - h.y) < 120 && dx > -36 && dx < 58) {
+      const pairedSlam = e.duelist && startPair('Slam', e, 'kill'); // SNAP V2 — he collapses at the snap, not on contact
+      if (!pairedSlam) {
+        e.dead = true;
+        disintegrate(e, S.mode === 'overdrive');
+        startDeath(e, 'slam');
+      }
+      h.vy = -430; h.jumpsUsed = Math.max(h.jumpsUsed, 1); h.slamming = false; h.returnBoostT = 0.7;
+      S.hitStop = Math.max(S.hitStop, 0.05); S.shake = Math.max(S.shake, 4);
+      floater(e.x, e.y - 108, 'SLAM!', '#ffd166');
+      continue;
+    }
+    if (Math.abs(e.y - h.y) < 96 && dx > -26 && dx < CONFIG.contactRange) {
+      if (h.slideT > 0 && !e.confusedT) { // UNDER him — he stops, turns around, stares (Will)
+        if (e.duelist && startPair('Slide', e, 'miss')) { /* SNAP V2 — his blade passes over her hat, authored */ }
+        else {
+          e.confusedT = 0.95; e.nearMissed = true;
+          creditRecharge(0.5); S.score += 25;
+          floater(e.x - 4, e.y - 100, 'SLIPPED BY', '#7df9ff');
+          SFX.dodge();
+        }
+      } else if (h.shieldT > 0) { // he crashes into the shield — no charge spent
+        const perfect = S.time - h.shieldStartT <= CONFIG.perfectWindow;
+        if (e.duelist && startPair(perfect ? 'Parry' : 'Block', e, perfect ? 'parry' : 'block')) { /* SNAP V2 — the clash is choreographed */ }
+        else {
+          e.dead = true; disintegrate(e, false); startDeath(e, 'cut');
+          h.parryT = 0.14; creditRecharge(1);
+          floater(h.x + 30, h.y - 96, 'BLOCKED', '#ff9ff3');
+          if (perfect) triggerPerfect();
+          SFX.deflect();
+        }
+      } else if (h.dodgeT > 0 || h.protectT > 0 || S.mode === 'overdrive') {
+        if (e.duelist && h.dodgeT > 0 && startPair('Roll', e, 'miss')) { /* SNAP V2 — he commits, she is already gone */ }
+        else if (!e.nearMissed) {
+          e.nearMissed = true; creditRecharge(1); floater(e.x, e.y - 100, 'NEAR MISS', '#7df9ff');
+          if (h.dodgeT > 0 && S.time - h.dodgeStartT <= CONFIG.perfectWindow) triggerPerfect();
+        }
+      } else {
+        loseHeart('ninja');
+      }
+    } else if (!e.nearMissed && dx < -40 && dx > -90 && Math.abs(e.y - h.y) >= 96) {
+      // she jumped clean over him — skim him and the game breathes slow-mo
+      e.nearMissed = true; creditRecharge(1);
+      S.afterimages.push({ x: h.x, y: h.y, t: 0.26, tint: 'blue', attack: false, facing: 1 });
+      S.arcs.push({ x: h.x + 4, y: h.y + 8, t: 0, max: 0.26, ang: 2.6 });
+      if (GROUND_Y - h.y <= 168) { triggerPerfect(); floater(e.x, e.y - 104, 'PERFECT CLEAR', '#aef7ff'); }
+      else floater(e.x, e.y - 104, 'CLEARED', '#7df9ff');
+    }
+  }
+  S.enemies = S.enemies.filter(e => !e.dead || e.sky);
+  // projectiles
+  for (const p of S.projectiles) {
+    if (p.dead) continue;
+    p.spin += dt * 14;
+    p.x += (p.vx - (p.reflected ? 0 : scroll * 0.35)) * dt;
+    if (p.reflected) {
+      // her reflected star hunts the nearest enemy ahead of it
+      for (const e of S.enemies) {
+        if (!e.dead && !e.sky && Math.abs(e.x - p.x) < 30 && Math.abs((e.y - 46) - p.y) < 52) {
+          e.dead = true; p.dead = true;
+          disintegrate(e, false);
+          startDeath(e, 'proj');
+          S.slowmoT = Math.max(S.slowmoT, 0.4); // the return kill gets a beat too
+          floater(e.x, e.y - 96, 'REFLECTED KILL', '#ff9ff3');
+          break;
+        }
+      }
+      if (p.x > W + 40) p.dead = true;
+      continue;
+    }
+    if (p.x < -30) { p.dead = true; continue; }
+    const dx = p.x - h.x, dy = p.y - (h.slideT > 0 ? h.y - 14 : h.y - 54); // sliding drops her line — stars sail clean over her
+    // THE WALK — charged and untouchable: she cuts incoming stars out
+    // of the air mid-stride, long before they reach her (Will)
+    if (S.walkT > 0 && dx > -20 && dx < 160 && Math.abs(dy) < 110) {
+      p.dead = true;
+      spawnFx(FX.impact, p.x, p.y, 0.16, 74, 0.9);
+      floater(p.x - 12, p.y - 28, 'CUT DOWN', '#7df9ff');
+      S.score += 25;
+      continue;
+    }
+    if (Math.abs(dx) < 30 && Math.abs(dy) < 34) {
+      if (h.shieldT > 0) {
+        p.reflected = true; p.vx = 560; h.parryT = 0.14; h.parryStar = true;
+        spawnFx(FX.counter, h.x + 44, h.y - 58, 0.22, 96, 1.3); // the gold return arc
+        S.slowmoT = Math.max(S.slowmoT, 0.28); // the send-back breathes too
+        creditRecharge(1);
+        floater(h.x + 26, h.y - 96, 'REFLECTED', '#ff9ff3');
+        if (S.time - h.shieldStartT <= CONFIG.perfectWindow) triggerPerfect();
+        SFX.deflect();
+      } else if (h.attackT > 0 || h.walkCutT > 0) { // a live slash swats it out of the air — a walk cut counts
+        p.dead = true; h.parryT = 0.12; h.parryStar = false;
+        burst(p.x, p.y, '#ffd166', 7, 150);
+        floater(p.x, p.y - 26, 'DEFLECTED', '#ffe14d');
+        creditRecharge(1);
+        SFX.deflect();
+      } else if (h.dodgeT > 0 || h.protectT > 0 || S.mode === 'overdrive') {
+        if (!p.nearMissed) {
+          p.nearMissed = true; creditRecharge(1);
+          if (h.dodgeT > 0 && S.time - h.dodgeStartT <= CONFIG.perfectWindow) triggerPerfect();
+        }
+      } else loseHeart('shuriken');
+    } else if (!p.nearMissed && p.x < h.x - 36 && Math.abs(dy) >= 34 && Math.abs(dy) < 130) {
+      p.nearMissed = true; creditRecharge(1); // jumped / ducked under it
+    }
+  }
+  S.projectiles = S.projectiles.filter(p => !p.dead);
+}
+
+
+// ============================================================
+// HER PROJECTILES — plasma shuriken. They kill at range, and when
+// one meets an enemy star they CANCEL each other out in a burst
+// that slows the world down a little.
+// ============================================================
+function updateShots(dt) {
+  const h = S.halo;
+  for (const s of S.shots) {
+    if (s.dead) continue;
+    s.spin += dt * 16;
+    s.x += s.vx * dt;
+    if (s.x > W + 40) { s.dead = true; continue; }
+    // cancel enemy projectiles
+    for (const p of S.projectiles) {
+      if (p.dead || p.reflected) continue;
+      if (Math.abs(p.x - s.x) < 26 && Math.abs(p.y - s.y) < 26) {
+        p.dead = true; s.dead = true;
+        burst(s.x, s.y, '#ffd166', 10, 170);
+        burst(s.x, s.y, '#7df9ff', 6, 130);
+        S.slowmoT = Math.max(S.slowmoT, 0.55); // the clash BREATHES — shuriken on shuriken gets its moment (Will)
+        S.combo++; S.bestCombo = Math.max(S.bestCombo, S.combo); S.comboAt = S.time; S.comboT = CONFIG.comboWindow;
+        S.score += 25;
+        creditRecharge(1);
+        floater(s.x, s.y - 24, 'CANCELLED +25', '#aef7ff');
+        beep(1420, 0.09, 'square', 0.04, -500);
+        break;
+      }
+    }
+    if (s.dead) continue;
+    // the Ronin turns her steel aside — no cheap kills on him
+    if (S.pursuit && S.pursuit.ronin && Math.abs(S.pursuit.ronin.x + 10 - s.x) < 30 && Math.abs((GROUND_Y - 80) - s.y) < 62) {
+      s.dead = true;
+      burst(s.x, s.y, '#ffd166', 6, 130);
+      floater(s.x, s.y - 22, 'DEFLECTED', '#ff9f43');
+      continue;
+    }
+    // hit an enemy
+    for (const e of S.enemies) {
+      if (e.dead) continue;
+      const ey = e.sky ? e.y + 16 : e.y - 48;
+      if (Math.abs(e.x - s.x) < 34 && Math.abs(ey - s.y) < 44) {
+        e.dead = true; s.dead = true;
+        disintegrate(e, S.mode === 'overdrive');
+        startDeath(e, e.sky ? 'sky' : 'proj');
+        break;
+      }
+    }
+  }
+  S.shots = S.shots.filter(s => !s.dead);
+}
+function drawShot(s) {
+  drawGlowShot(FX.shot, FX.shotTail, s.x, s.y, 1, s.spin, 44, '#22d3ee'); // her cyan shot — bright core, lit tail
+}
+
+// ============================================================
+// SKY SHINOBI — the aerial interception, over a ground fight
+// ============================================================
+function skyFormationSize(d) {
+  let n = 0;
+  for (const b of CONFIG.aerial.bands) if (d >= b.from) n = b.n;
+  return n;
+}
+function spawnSky() {
+  const e = {
+    sky: true, dead: false, state: 'approach',
+    x: W + 80, y: 120 + Math.random() * 60, lane: 1,
+    bobPhase: Math.random() * 6, aimT: 0, windupT: 0, runPhase: 0
+  };
+  S.enemies.push(e);
+}
+function updateSky(dt, scroll) {
+  const h = S.halo, A = CONFIG.aerial;
+  const want = S.mode === 'playing' ? skyFormationSize(S.distance) : 0;
+  const active = S.enemies.filter(e => e.sky && !e.dead).length;
+  S.skySpawnT -= dt;
+  if (want > 0 && active < want && S.skySpawnT <= 0) { spawnSky(); S.skySpawnT = 6 + Math.random() * 4; }
+  for (const e of S.enemies) {
+    if (!e.sky || e.dead) continue;
+    e.bobPhase += dt * 3.2;
+    if (e.state === 'approach') {
+      e.x -= (scroll * 0.55 + 130) * dt;
+      e.y += ((GROUND_Y - 190) - e.y) * Math.min(1, dt * 1.6);
+      if (e.x < h.x + 330) {
+        // fairness director: he only commits when she holds an answer
+        if (h.charges > 0 || h.dodgeCd <= 0 || h.blockCd <= 0 || S.mode === 'overdrive') { e.state = 'aim'; e.aimT = 0; }
+        else e.x = h.x + 330; // holds the standoff
+      }
+    } else if (e.state === 'aim') {
+      e.x += (h.x + 250 - e.x) * Math.min(1, dt * 2.2);
+      e.y += ((h.y - 150) - e.y) * Math.min(1, dt * 2.2);
+      e.aimT += dt;
+      if (e.aimT >= 0.35) { e.state = 'windup'; e.windupT = A.windup; SFX.warn(); }
+    } else if (e.state === 'windup') {
+      e.windupT -= dt;
+      if (e.windupT <= 0) e.state = 'strike';
+    } else if (e.state === 'strike') {
+      const dx = h.x - e.x, dy = (h.y - 40) - e.y;
+      const dist = Math.max(1, Math.hypot(dx, dy));
+      e.x += (dx / dist) * A.strikeSpeed * dt;
+      e.y += (dy / dist) * A.strikeSpeed * dt;
+      if (dist < 36) {
+        if (h.shieldT > 0) {
+          e.dead = true; disintegrate(e, false); startDeath(e, 'sky');
+          ripple(h.x + 16, h.y - 40, '#ff9ff3');
+          floater(e.x, e.y - 30, 'DEFLECTED', '#ff9ff3');
+          creditRecharge(1); h.parryT = 0.14;
+          if (S.time - h.shieldStartT <= CONFIG.perfectWindow) triggerPerfect();
+          SFX.deflect();
+        } else if (h.dodgeT > 0 || h.protectT > 0) {
+          e.state = 'exit';
+          floater(h.x, h.y - 100, 'EVADED', '#7df9ff');
+        } else if (S.mode === 'overdrive' || (h.charges > 0 && h.recoverT <= 0)) {
+          if (S.mode !== 'overdrive') { h.charges--; h.chargeT = 0; }
+          e.dead = true; disintegrate(e, S.mode === 'overdrive');
+          startDeath(e, S.mode === 'overdrive' ? 'skyOD' : 'sky');
+          h.attackT = 0.16; h.recoverT = 0.12;
+          S.hitStop = Math.max(S.hitStop, 0.05);
+          floater(e.x, e.y - 30, 'INTERCEPTED', '#7df9ff');
+          SFX.slash();
+        } else loseHeart('sky');
+      }
+    } else if (e.state === 'exit') {
+      e.x += 520 * dt; e.y -= 190 * dt;
+      if (e.x > W + 90 || e.y < -70) e.dead = true;
+    }
+  }
+}
+
+// ============================================================
+// THE RONIN — a ground pursuit. He runs her down from behind.
+// ============================================================
+function startPursuit() {
+  S.pursuit = {
+    phase: 'warn', warnT: 2.0, lungeT: 2.4, telegraph: 0, lunges: 0,
+    ronin: { x: -90, y: GROUND_Y, runPhase: 0, dead: false }
+  };
+  S.stats.roninEncounters++;
+  SFX.warn();
+}
+function roninDefeated(byCut) {
+  const p = S.pursuit;
+  if (!p) return;
+  const r = p.ronin;
+  if (byCut) { // she turns into the rear cut, then resets — and he gets his own death film
+    S.halo.counterT = 0.36;
+    S.dying.push({ route: DEATH_ROUTES[S.mode === 'overdrive' ? 'roninOD' : 'ronin'], t: 0, x: r.x, y: r.y, sky: false, od: S.mode === 'overdrive' });
+    if (!S.enemies.some(e => !e.dead && Math.abs(e.x - r.x) < 280)) S.slowmoT = Math.max(S.slowmoT, 0.16);
+    spawnFx(FX.burst, r.x, r.y - 62, 0.3, 128, 1.6); // finisher burst
+  }
+  burst(r.x, r.y - 50, '#ff4757', 22, 240);
+  burst(r.x, r.y - 50, '#ffe14d', 10, 170);
+  S.arcs.push({ x: r.x, y: r.y - 50, t: 0, max: 0.24, ang: 0.4 });
+  S.flashes.push({ x: r.x, y: r.y - 50, t: 0.12, max: 0.12 });
+  S.score += 500; S.kills++;
+  floater(r.x, r.y - 110, byCut ? 'REVERSE CUT +500' : '+500', '#ffe14d');
+  if (byCut) S.stats.rearCounters++;
+  S.stats.roninKills++;
+  S.pursuit = null;
+  S.pursuitTimer = 55 + Math.random() * 15;
+  SFX.kill();
+}
+function updateRonin(dt, scroll) {
+  const h = S.halo;
+  if (!S.pursuit) {
+    if (S.mode === 'playing' && S.distance > 420) {
+      S.pursuitTimer -= dt;
+      if (S.pursuitTimer <= 0) startPursuit();
+    }
+    return;
+  }
+  const p = S.pursuit, r = p.ronin;
+  r.runPhase += dt * 11;
+  if (p.phase === 'warn') {
+    r.x += (scroll * 0.7 + 190) * dt;
+    p.warnT -= dt;
+    if (p.warnT <= 0) { p.phase = 'active'; r.x = Math.min(r.x, h.x - 150); }
+    return;
+  }
+  // active: he holds a menacing gap behind her, then lunges
+  if (p.telegraph > 0) {
+    p.telegraph -= dt;
+    // resolutions, in order: dodge, block, jump the sweep, reverse cut
+    if (h.dodgeT > 0) { p.telegraph = 0; p.lunges++; floater(h.x, h.y - 104, 'EVADED', '#7df9ff'); if (S.time - h.dodgeStartT <= CONFIG.perfectWindow) triggerPerfect(); r.x = h.x - 170; }
+    else if (p.telegraph <= 0.1 && !h.grounded && h.y < GROUND_Y - 96) { p.telegraph = 0; p.lunges++; floater(h.x, h.y - 60, 'OVER THE BLADE', '#7df9ff'); r.x = h.x - 170; creditRecharge(1); }
+    else if (p.telegraph <= 0.12 && h.shieldT > 0) { p.telegraph = 0; p.lunges++; h.parryT = 0.16; floater(h.x, h.y - 104, 'DEFLECTED', '#ff9ff3'); creditRecharge(1); SFX.deflect(); r.x = h.x - 170; }
+    else if (p.telegraph <= 0.12 && h.charges > 0) {
+      h.charges--; h.chargeT = 0;
+      S.hitStop = Math.max(S.hitStop, 0.06);
+      startSoloPair('Ronin counter'); // her side of the authored counter (Snap V2)
+      roninDefeated(true);
+      return;
+    }
+    else if (p.telegraph <= 0) { loseHeart('ronin'); return; }
+  } else {
+    const gapTarget = h.x - 165;
+    r.x += (gapTarget - r.x) * Math.min(1, dt * 2.4) + Math.sin(S.time * 2) * 6 * dt;
+    p.lungeT -= dt;
+    if (p.lungeT <= 0) { p.telegraph = 0.55; p.lungeT = 2.5 + Math.random() * 0.7; SFX.warn(); }
+  }
+  if (p.lunges >= 3) { // survived him — he falls back into the trees
+    S.stats.pursuitsSurvived++;
+    floater(r.x + 40, r.y - 110, 'PURSURIT SURVIVED', '#7df9ff');
+    S.pursuit = null;
+    S.pursuitTimer = 55 + Math.random() * 15;
+  }
+}
+
+// ============================================================
+// PHANTOM OVERDRIVE
+// ============================================================
+function checkMilestones() {
+  const m = milestoneFor(S.nextMilestoneIdx);
+  if (S.mode === 'playing' && S.distance >= m.at) {
+    S.mode = 'overdrive-charge';
+    S.odChargeT = CONFIG.odChargeTime;
+    S.odFrom = m.at; S.odTo = m.to;
+    SFX.overdrive();
+  }
+}
+function updateOverdrive(dt) {
+  const h = S.halo;
+  if (S.mode === 'overdrive-charge') {
+    S.odChargeT -= dt;
+    if (S.odChargeT <= 0) {
+      S.mode = 'overdrive';
+      S.odCount++;
+      floater(h.x + 60, h.y - 120, 'PHANTOM OVERDRIVE', '#ff6b81');
+    }
+    return;
+  }
+  if (S.mode === 'overdrive') {
+    // distance burns fast toward the skip target; exit hands her back
+    // mid-run, protected, on the ground — no leap to rescue anymore
+    if (S.distance >= S.odTo) {
+      S.mode = 'playing';
+      S.nextMilestoneIdx++;
+      h.protectT = 1.1;
+      floater(h.x + 40, h.y - 110, 'OVERDRIVE COMPLETE', '#7df9ff');
+    }
+  }
+}
+
+// ============================================================
+// MAIN UPDATE
+// ============================================================
+function update(dtRaw) {
+  const h = S.halo;
+  let dt = dtRaw;
+  if (S.slowmoT > 0) { S.slowmoT -= dtRaw; dt = dtRaw * 0.35; }
+  if (S.hitStop > 0) { S.hitStop -= dtRaw; dt = Math.min(dt, dtRaw * 0.1); }
+  const zoomTarget = S.mode === 'overdrive-charge' ? 1.03 : 1; // no camera zoom in normal movement (Will, pack 4)
+  S.zoom += (zoomTarget - S.zoom) * Math.min(1, dtRaw * 3);
+  // scene crossfade, sprite FX, scanner lock cycle, storm bolts (pack 4)
+  if (S.sceneFade < 1) { S.sceneFade = Math.min(1, S.sceneFade + dtRaw / 1.4); if (S.sceneFade >= 1) S.scenePrev = null; }
+  updateFx(dtRaw);
+  S.crackT = Math.max(0, S.crackT - dtRaw);
+  S.bootT = Math.max(0, S.bootT - dtRaw);
+  S.scanT = Math.max(0, S.scanT - dtRaw);
+  S.lockAnim = Math.max(0, S.lockAnim - dtRaw);
+  if (S.lockTarget && (S.lockTarget.dead || S.lockAnim <= 0)) S.lockTarget = null;
+  if ((S.mode === 'playing' || S.mode === 'overdrive') && !S.lockTarget) {
+    S.lockT -= dtRaw;
+    if (S.lockT <= 0) {
+      S.lockT = 2.6;
+      let best = null, bd = 720;
+      for (const e of S.enemies) { if (!e.dead && e.x > S.halo.x && e.x - S.halo.x < bd) { best = e; bd = e.x - S.halo.x; } }
+      if (best) { S.lockTarget = best; S.lockAnim = 0.85; }
+    }
+  }
+  S.boltT -= dtRaw;
+  if (S.boltT < -0.2) S.boltT = 3.5 + Math.random() * 3;
+  S.time += dt;
+  // wind gusts
+  S.gustT -= dt;
+  if (S.gustT <= 0) { S.gust = 1; S.gustT = 5 + Math.random() * 6; }
+  if (S.gust > 0) S.gust = Math.max(0, S.gust - dt / 1.6);
+  // environment chapter cards
+  const env = envAt(S.distance);
+  if (env.name !== S.lastEnv) { S.lastEnv = env.name; S.envName = env.name; S.envFlashT = 2.2; }
+  S.envFlashT = Math.max(0, S.envFlashT - dtRaw);
+  S.flashT = Math.max(0, S.flashT - dtRaw * 1.4);
+  S.shake = Math.max(0, S.shake - dtRaw * 26);
+  S.shakeY = Math.max(0, (S.shakeY || 0) - dtRaw * 34); // the slam's downward camera impulse, spent fast
+
+  if (S.mode === 'loading') { S.loadT += dtRaw; if (window.Z7TICK) window.Z7TICK(dtRaw); if (S.loadT > 1.15 && window.Z7READY) S.mode = 'title'; return; }
+  if (S.mode === 'title' || S.mode === 'howto') { // she runs in place under the menu — alive from frame one
+    h.runTime += dt * 1.15;
+    return;
+  }
+  if (S.mode === 'gameover' || S.paused) return;
+
+  // run clock — the unlocks tick on survival time
+  S.elapsed += dt;
+  if (!S.unlocks.jump && S.elapsed >= CONFIG.unlockJumpAt) {
+    S.unlocks.jump = true;
+    S.banner = { text: 'DOUBLE JUMP UNLOCKED', t: 2.2 };
+    SFX.overdrive();
+  }
+  if (!S.unlocks.dodge && S.elapsed >= CONFIG.unlockDodgeAt) {
+    S.unlocks.dodge = true;
+    S.halo.dodgeCharges = 2;
+    S.banner = { text: 'DOUBLE DODGE UNLOCKED', t: 2.2 };
+    SFX.overdrive();
+  }
+  if (S.banner) { S.banner.t -= dtRaw; if (S.banner.t <= 0) S.banner = null; }
+  S.perfectCd = Math.max(0, S.perfectCd - dtRaw);
+  S.perfectFlashT = Math.max(0, S.perfectFlashT - dtRaw);
+  // the combo lives only while the chain keeps moving
+  if (S.comboT > 0) {
+    S.comboT -= dt;
+    if (S.comboT <= 0) {
+      if (S.combo > 1) { S.score += S.combo * 10; floater(h.x + 30, h.y - 110, 'COMBO BANKED +' + (S.combo * 10), '#ffe14d'); }
+      S.combo = 0;
+    }
+  }
+  // locomotion stages (Will): WALK 0-10s, JOG 10-20s, RUN 20-30s, SPRINT 30s+
+  const st = S.elapsed < 10 ? 0 : S.elapsed < 20 ? 1 : S.elapsed < 30 ? 2 : 3;
+  if (st !== S.stage) {
+    S.stage = st;
+    if (st === 1) { S.halo.walkOutT = Math.max(S.halo.walkOutT, 0.3); floater(S.halo.x + 60, S.halo.y - 150, 'JOG', '#7df9ff'); }
+    if (st === 2) floater(S.halo.x + 60, S.halo.y - 150, 'RUN', '#7df9ff');
+    if (st === 3) floater(S.halo.x + 60, S.halo.y - 150, 'SPRINT', '#ff9f43');
+  }
+  // THE WALK triggers the moment the chain reaches x15 (pack 5)
+  if (S.walkCd > 0) S.walkCd -= dt;
+  if (S.mode === 'playing' && S.walkT <= 0 && S.walkCd <= 0 && S.combo >= 15 && S.halo.grounded && S.halo.walkOutT <= 0) enterWalk();
+  const scroll = updateHalo(dt);
+  const speedNow = scroll * (S.mode === 'overdrive' ? 1.55 : 1);
+  S.scroll += speedNow * dt;
+  S.distance += speedNow * dt * 0.06 * (S.mode === 'overdrive' ? 1.6 : 1);
+  checkMilestones();
+  updateOverdrive(dt);
+  updatePair(dt);
+  updateEnemies(dt, scroll);
+  updateDying(dt, scroll);
+  updateShots(dt);
+  updateSky(dt, scroll);
+  updateRonin(dt, scroll);
+  // fx pools
+  for (const p of S.particles) { p.x += p.vx * dt; p.y += p.vy * dt; p.vy += 130 * dt; p.life -= dt; }
+  S.particles = S.particles.filter(p => p.life > 0);
+  for (const f of S.floaters) { f.y -= 34 * dt; f.life -= dt * 0.8; }
+  S.floaters = S.floaters.filter(f => f.life > 0);
+  for (const r of S.ripples) { r.r += 260 * dt; r.life -= dt; }
+  S.ripples = S.ripples.filter(r => r.life > 0);
+  for (const a of S.arcs) a.t += dt;
+  S.arcs = S.arcs.filter(a => a.t < a.max);
+  for (const f of S.flashes) f.t -= dt;
+  S.flashes = S.flashes.filter(f => f.t > 0);
+  for (const a of S.afterimages) { a.x -= scroll * 0.4 * dt; a.t -= dt; }
+  S.afterimages = S.afterimages.filter(a => a.t > 0);
+  // scarf ribbon
+  if (S.mode === 'playing' || S.mode === 'overdrive' || S.mode === 'overdrive-charge') {
+    for (const p of S.ribbon) p.x -= scroll * dt * 0.92;
+    S.ribbon.unshift({ x: h.x - 2, y: (h.y - 66) + Math.sin(S.time * 7) * 2.5 });
+    if (S.ribbon.length > 16) S.ribbon.pop();
+  } else if (S.ribbon.length) S.ribbon.pop();
+}
+
+// ============================================================
+// ANIMATED MENU (Halo_Animated_Menu pack) — the opening video IS
+// the home screen: title and buttons are baked into it, transparent
+// hit targets ride on top and fire halo:start / halo:help, bound to
+// the real handlers. The video pauses whenever she is running.
+// ============================================================
+const menuWrapEl = document.getElementById('menuWrap');
+const menuVideoEl = document.getElementById('menuVideo');
+let menuShown = null;
+if (window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches && menuVideoEl && menuVideoEl.pause) menuVideoEl.autoplay = false;
+window.addEventListener('halo:start', e => { e.preventDefault(); startGame(); });
+window.addEventListener('halo:help', e => { e.preventDefault(); if (S.mode === 'title') S.mode = 'howto'; });
+function bindMenuButton(id, evName) {
+  const b = document.getElementById(id);
+  if (b && b.addEventListener) b.addEventListener('click', () => { window.dispatchEvent(new CustomEvent(evName, { cancelable: true })); });
+}
+bindMenuButton('menuStart', 'halo:start');
+bindMenuButton('menuHelp', 'halo:help');
+window.addEventListener('halo:lab', e => { e.preventDefault(); if (S.mode === 'title') enterLab(); });
+bindMenuButton('menuLab', 'halo:lab');
+function syncMenu() {
+  if (!menuWrapEl || !menuWrapEl.style) return;
+  const show = S.mode === 'title';
+  if (show === menuShown) return;
+  menuShown = show;
+  menuWrapEl.style.display = show ? 'block' : 'none';
+  if (menuVideoEl && menuVideoEl.play && menuVideoEl.pause) { if (show) { const pr = menuVideoEl.play(); if (pr && pr.catch) pr.catch(() => {}); } else menuVideoEl.pause(); }
+}
+function startGame() {
+  const keepMode = 'playing';
+  S = newState(keepMode);
+  S.halo.charges = CONFIG.startCharges;
+  S.bootT = 0.9; S.scanT = 1.15; // her scanner boots and sweeps once as the run begins
+  S.spawnTimer = 2.6; // a breath before the first enemy — the walk settles in first
+  S.halo.protectT = Math.max(S.halo.protectT, 1.9);
+  musicStarted = true; syncMusic(); // the beat drops when the run starts, and keeps rolling through menus
+}
+// dev tools (hidden bar, D key) — dev runs never save records
+function devSkip() { S.devUsed = true; S.distance += 500; }
+function devOverdrive() {
+  S.devUsed = true;
+  if (S.mode === 'playing') { S.mode = 'overdrive-charge'; S.odChargeT = CONFIG.odChargeTime; const m = milestoneFor(S.nextMilestoneIdx); S.odFrom = S.distance; S.odTo = Math.max(m.to, S.distance + 300); }
+}
+function devRonin() { S.devUsed = true; if (!S.pursuit) startPursuit(); }
+function devSky() { S.devUsed = true; spawnSky(); }
+function devThrower() { S.devUsed = true; const e = { x: W - 160, y: GROUND_Y, lane: 1, dead: false, thrower: true, aiming: false, aimT: 0, throwT: 0.8, runPhase: 0, runSpeed: 0, parkX: W - 300, sky: false, nearMissed: false }; S.enemies.push(e); }
+
+
+// ============================================================
+// DRAW — background & ground
+// ============================================================
+function drawBackground() {
+  const env = envAt(S.distance);
+  const skyGrad = ctx.createLinearGradient(0, 0, 0, H);
+  skyGrad.addColorStop(0, '#070b26'); skyGrad.addColorStop(0.6, '#0d1440'); skyGrad.addColorStop(1, '#05060f');
+  ctx.fillStyle = skyGrad; ctx.fillRect(0, 0, W, H);
+  // SCENE STAGES (pack 4) — forest, then crimson at 20s, neon at 30s,
+  // storm at 45s; Overdrive burns its own sky and blends back after.
+  const stage = S.mode === 'overdrive' || S.mode === 'overdrive-charge' ? 'od'
+    : S.elapsed < 20 ? 'forest' : S.elapsed < 30 ? 'crimson' : S.elapsed < 45 ? 'neon' : 'storm';
+  if (stage !== S.sceneName) { if (S.sceneName) { S.scenePrev = S.sceneName; S.sceneFade = 0; } S.sceneName = stage; }
+  const drawSceneImg = (img, alpha) => {
+    if (!img || !img.complete || !img.naturalWidth) return false;
+    const sc = Math.max(W / img.naturalWidth, H / img.naturalHeight);
+    const iw = img.naturalWidth * sc, ih = img.naturalHeight * sc;
+    const ox = -(iw - W) / 2 - ((S.scroll * 0.04) % 40);
+    ctx.save(); ctx.globalAlpha = alpha;
+    ctx.drawImage(img, ox, H - ih, iw, ih);
+    ctx.restore();
+    return true;
+  };
+  let sceneDrew = false;
+  if (S.scenePrev && S.sceneFade < 1) sceneDrew = drawSceneImg(WORLD[S.scenePrev], 1) || sceneDrew;
+  sceneDrew = drawSceneImg(WORLD[stage], S.scenePrev ? S.sceneFade : 1) || sceneDrew;
+  if (!sceneDrew && artReady(ART.forest)) { // fallback until the stage art decodes
+    const im = ART.forest, ih = H * 0.94, iw = ih * im.naturalWidth / im.naturalHeight;
+    const off = -((S.scroll * 0.22) % (iw * 2));
+    ctx.save(); ctx.globalAlpha = 0.96;
+    for (let x = off - iw * 2; x < W + iw; x += iw * 2) {
+      ctx.drawImage(im, x, 0, iw, ih);
+      ctx.save(); ctx.translate(x + iw * 2, 0); ctx.scale(-1, 1); ctx.drawImage(im, 0, 0, iw, ih); ctx.restore();
+    }
+    ctx.restore();
+  }
+  // parallax layers: skyline crawls at 0.12x, fog drifts at 0.2x, trees frame the edges
+  if (WORLD.skyline.complete && WORLD.skyline.naturalWidth) {
+    const im = WORLD.skyline, lh = 196, lw = lh * im.naturalWidth / im.naturalHeight;
+    const off = -((S.scroll * 0.12) % lw);
+    ctx.save(); ctx.globalAlpha = 0.82;
+    for (let x = off - lw; x < W + lw; x += lw) ctx.drawImage(im, x, GROUND_Y - lh + 30, lw, lh);
+    ctx.restore();
+  }
+  if (WORLD.fog.complete && WORLD.fog.naturalWidth) {
+    const im = WORLD.fog, lh = 250, lw = lh * im.naturalWidth / im.naturalHeight;
+    const off = -((S.scroll * 0.2) % lw);
+    ctx.save(); ctx.globalAlpha = 0.20;
+    for (let x = off - lw; x < W + lw; x += lw) ctx.drawImage(im, x, GROUND_Y - lh + 66, lw, lh);
+    ctx.restore();
+  }
+  if (stage === 'storm' && S.boltT < 0 && WORLD.lightning) { // lightning behind the actors
+    ctx.save(); ctx.globalAlpha = Math.max(0, 0.75 * (1 + S.boltT / 0.2));
+    if (FX.lightning.complete && FX.lightning.naturalWidth) ctx.drawImage(FX.lightning, 60, 26, W - 120, 92);
+    ctx.fillStyle = 'rgba(190,200,255,' + (0.10 * (1 + S.boltT / 0.2)) + ')'; ctx.fillRect(0, 0, W, H);
+    ctx.restore();
+  }
+  if (WORLD.trees.complete && WORLD.trees.naturalWidth) {
+    // stretched to the full frame on purpose: at natural aspect the image
+    // is wider than the canvas and its trunks ended mid-air (Will caught it)
+    ctx.save(); ctx.globalAlpha = 0.95;
+    ctx.drawImage(WORLD.trees, 0, 0, W, H);
+    ctx.restore();
+  }
+  if (stage === 'crimson') { // embers rise through the blood-moon air
+    ctx.fillStyle = 'rgba(255,120,50,0.5)';
+    for (let i = 0; i < 12; i++) {
+      const ex = ((i * 257 - S.scroll * 0.7) % (W + 30) + W + 30) % (W + 30) - 15;
+      const ey = H - ((S.time * (22 + (i % 4) * 9) + i * 151) % (H + 30));
+      ctx.globalAlpha = 0.25 + (i % 5) * 0.09;
+      ctx.fillRect(ex, ey, 2.4, 2.4);
+    }
+    ctx.globalAlpha = 1;
+  }
+  // drifting fog bands
+  ctx.fillStyle = 'rgba(160,190,255,0.05)';
+  for (let i = 0; i < 3; i++) {
+    const fy = 210 + i * 90 + Math.sin(S.time * 0.24 + i * 2.1) * 7;
+    ctx.fillRect(0, fy, W, 26);
+  }
+  // ambient energy motes
+  ctx.fillStyle = 'rgba(125,249,255,0.35)';
+  for (let i = 0; i < 22; i++) {
+    const mx = ((i * 173 - S.scroll * 0.5 - S.time * 9) % (W + 40) + W + 40) % (W + 40) - 20;
+    const my = 60 + ((i * 97 + Math.sin(S.time * 0.7 + i) * 14 + H) % (H - 120));
+    ctx.fillRect(mx, my, 2, 2);
+  }
+  // falling petals — always drifting
+  ctx.fillStyle = 'rgba(255,150,190,0.75)';
+  for (let i = 0; i < 22; i++) {
+    const px = ((i * 211 - S.scroll * 0.85 - S.time * (14 + S.gust * 130)) % (W + 60) + W + 60) % (W + 60) - 30;
+    const py = ((i * 131 + S.time * (26 + (i % 5) * 7)) % (H + 40)) - 20;
+    ctx.save(); ctx.translate(px, py); ctx.rotate(S.time * 1.3 + i * 1.7);
+    ctx.beginPath(); ctx.ellipse(0, 0, 4.6, 2.6, 0, 0, 7); ctx.fill();
+    ctx.restore();
+  }
+  // WIND GUST — visible air
+  if (S.gust > 0.05) {
+    ctx.save(); ctx.strokeStyle = 'rgba(210,245,255,' + (0.28 * S.gust) + ')'; ctx.lineWidth = 2; ctx.lineCap = 'round';
+    for (let i = 0; i < 7; i++) {
+      const gy = 60 + i * 62 + Math.sin(S.time * 3 + i * 2.4) * 9;
+      const gx = ((i * 331 - S.time * 780) % (W + 320) + W + 320) % (W + 320) - 160;
+      ctx.beginPath(); ctx.moveTo(gx, gy);
+      ctx.quadraticCurveTo(gx + 60, gy - 7 - S.gust * 5, gx + 128, gy);
+      ctx.stroke();
+    }
+    ctx.restore();
+    ctx.fillStyle = 'rgba(255,150,190,' + (0.65 * S.gust) + ')';
+    for (let i = 0; i < 10; i++) {
+      const px = ((i * 149 - S.time * 660) % (W + 80) + W + 80) % (W + 80) - 40;
+      const py = (i * 83 + S.time * 60) % H;
+      ctx.save(); ctx.translate(px, py); ctx.rotate(S.time * 4 + i);
+      ctx.beginPath(); ctx.ellipse(0, 0, 5, 2.8, 0, 0, 7); ctx.fill();
+      ctx.restore();
+    }
+  }
+}
+function drawGround() {
+  // the one level: a real ground plane — stone path on top, earth face below
+  const segW = 92, off = -(S.scroll % segW);
+  // earth face: layered strata fading to black, texture scrolling slower
+  const face = ctx.createLinearGradient(0, GROUND_Y, 0, H);
+  face.addColorStop(0, '#171126'); face.addColorStop(0.35, '#100b1e'); face.addColorStop(1, '#040309');
+  ctx.fillStyle = face; ctx.fillRect(0, GROUND_Y - 2, W, H - GROUND_Y + 2);
+  ctx.fillStyle = 'rgba(0,0,0,0.35)';
+  ctx.fillRect(0, GROUND_Y + 34, W, 2); ctx.fillRect(0, GROUND_Y + 62, W, 3);
+  const rockOff = -(S.scroll * 0.92 % 64);
+  for (let x = rockOff - 64; x < W + 64; x += 64) {
+    const idx = Math.round((x + S.scroll * 0.92) / 64);
+    const h1 = Math.abs(Math.sin(idx * 12.9898) * 43758.5453) % 1;
+    const h2 = Math.abs(Math.sin(idx * 39.7) * 24634.63) % 1;
+    ctx.fillStyle = 'rgba(190,170,230,' + (0.05 + h1 * 0.06) + ')';
+    ctx.beginPath(); ctx.ellipse(x + 8 + h1 * 40, GROUND_Y + 30 + h2 * 48, 5 + h1 * 7, 3 + h2 * 3, h1 * 2, 0, 7); ctx.fill();
+    if (h2 > 0.55) { // root strands hanging into the face
+      ctx.strokeStyle = 'rgba(90,70,50,0.5)'; ctx.lineWidth = 1.4;
+      ctx.beginPath(); ctx.moveTo(x + 14 + h1 * 30, GROUND_Y + 16);
+      ctx.quadraticCurveTo(x + 18 + h1 * 30, GROUND_Y + 30, x + 12 + h1 * 30, GROUND_Y + 40 + h2 * 14); ctx.stroke();
+    }
+  }
+  // the pack-4 floor: a moss-topped stone slab, its surface pinned to the run line
+  if (WORLD.floor.complete && WORLD.floor.naturalWidth) {
+    const im = WORLD.floor, fh = 216, fw = fh * im.naturalWidth / im.naturalHeight;
+    const foff = -(S.scroll % fw);
+    for (let x = foff - fw; x < W + fw; x += fw) ctx.drawImage(im, x, GROUND_Y - 68, fw, fh);
+  } else {
+    ctx.fillStyle = '#1a1528';
+    ctx.fillRect(0, GROUND_Y - 2, W, 22);
+    ctx.fillStyle = '#241c38';
+    for (let x = off - segW; x < W + segW; x += segW) ctx.fillRect(x, GROUND_Y - 2, segW - 3, 22);
+    ctx.fillStyle = 'rgba(0,0,0,0.4)'; ctx.fillRect(0, GROUND_Y + 20, W, 3);
+  }
+  // worn flecks + resting petals on the path, deterministic per segment
+  for (let x = off - segW; x < W + segW; x += segW) {
+    const idx = Math.round((x + S.scroll) / segW);
+    const h1 = Math.abs(Math.sin(idx * 12.9898) * 43758.5453) % 1;
+    const h2 = Math.abs(Math.sin(idx * 78.233) * 12543.21) % 1;
+    ctx.fillStyle = 'rgba(200,190,230,0.13)';
+    ctx.fillRect(x + 12 + h1 * 56, GROUND_Y + 4 + h2 * 10, 9, 2);
+    if (h2 > 0.45) { ctx.fillStyle = 'rgba(255,150,190,0.5)'; ctx.beginPath(); ctx.ellipse(x + 20 + h1 * 50, GROUND_Y + 8 + h2 * 8, 3.4, 1.9, h1 * 3, 0, 7); ctx.fill(); }
+    if (h1 > 0.62) { // grass tufts whipping past on the near edge
+      ctx.strokeStyle = 'rgba(46,220,190,0.4)'; ctx.lineWidth = 1.6;
+      const gx = x + 26 + h2 * 44;
+      for (let b = -1; b <= 1; b++) {
+        ctx.beginPath(); ctx.moveTo(gx, GROUND_Y - 1);
+        ctx.quadraticCurveTo(gx + b * 3 - 3, GROUND_Y - 8, gx + b * 5 - 6, GROUND_Y - 12 - h1 * 5);
+        ctx.stroke();
+      }
+    }
+  }
+  // neon moss edge — the line she runs on
+  ctx.save();
+  ctx.strokeStyle = 'rgba(25,227,194,0.55)'; ctx.lineWidth = 2;
+  ctx.shadowColor = '#19e3c2'; ctx.shadowBlur = 7;
+  ctx.beginPath(); ctx.moveTo(0, GROUND_Y - 1); ctx.lineTo(W, GROUND_Y - 1); ctx.stroke();
+  ctx.restore();
+  // speed streaks low over the path when she is really moving
+  const sp = speedMultiplier(S.distance);
+  if ((S.mode === 'playing' || S.mode === 'overdrive') && sp > 1.15) {
+    ctx.save(); ctx.strokeStyle = 'rgba(190,240,255,' + Math.min(0.3, (sp - 1.15) * 0.3) + ')'; ctx.lineWidth = 2;
+    for (let i = 0; i < 6; i++) {
+      const sx = ((i * 263 - S.scroll * 1.7) % (W + 200) + W + 200) % (W + 200) - 100;
+      const sy = GROUND_Y - 8 - (i % 3) * 13;
+      ctx.beginPath(); ctx.moveTo(sx, sy); ctx.lineTo(sx + 44, sy); ctx.stroke();
+    }
+    ctx.restore();
+  }
+}
+function shadowAt(x, y, w) {
+  ctx.save(); ctx.fillStyle = 'rgba(0,0,0,0.34)';
+  ctx.beginPath(); ctx.ellipse(x, y + 4, w, 6, 0, 0, 7); ctx.fill();
+  ctx.restore();
+}
+
+// ============================================================
+// DRAW — enemies
+// ============================================================
+function drawEnemy(e) {
+  if (e.sky) { drawSkyEnemy(e); return; }
+  shadowAt(e.x, GROUND_Y, 30);
+  if (e.confusedT > 0) { // slid under — stopped dead, looking back the wrong way (Will)
+    const drewC = drawPose(NRUN[0], 0.5, e.x, e.y, 103, { flip: true });
+    if (!drewC) drawActor(1, e.x, e.y, 96, { flip: true });
+    ctx.save();
+    ctx.fillStyle = '#ffffff'; ctx.font = '900 27px Arial'; ctx.textAlign = 'center';
+    ctx.shadowColor = '#000'; ctx.shadowBlur = 5;
+    ctx.fillText('?', e.x + 16, e.y - 116 + Math.sin(S.time * 5) * 3);
+    ctx.restore();
+    return;
+  }
+  if (e.paired && S.pair && S.pair.enemy === e) { // SNAP V2 — the pair owns his pose
+    const f = pairFrame();
+    const img = f ? pairEnemyImg(f[1]) : null;
+    if (img && img.complete && img.naturalWidth) { drawPose(img, 0.5, e.x, e.y, e.duelist ? 134 : 118, {}); return; }
+  }
+  if (e.duelist) { // the Duelist's own approach: E1/E5 advance, E2 commits, E7 recoils
+    let img = EDUEL['E1'];
+    if (e.recoilT > 0) img = EDUEL['E7'];
+    else if ((e.x - S.halo.x) < 260 && (e.x - S.halo.x) > 0) img = EDUEL['E2'];
+    else img = (Math.floor(e.runPhase * 0.55) % 2 === 0) ? EDUEL['E1'] : EDUEL['E5'];
+    if (img && img.complete && img.naturalWidth) { drawPose(img, 0.5, e.x, e.y - Math.abs(Math.sin(e.runPhase)) * 2, 134, {}); return; }
+  }
+  if (e.thrower && e.aiming) { // the amber charge gathers at his hand before the throw (pack 4)
+    const cr = 3 + (e.aimT / 0.65) * 6;
+    ctx.save();
+    ctx.fillStyle = '#ffbf47'; ctx.shadowColor = '#ff9f43'; ctx.shadowBlur = 16;
+    ctx.beginPath(); ctx.arc(e.x - 24, e.y - 76, cr, 0, 7); ctx.fill();
+    ctx.fillStyle = '#fff6dd'; ctx.beginPath(); ctx.arc(e.x - 24, e.y - 76, cr * 0.45, 0, 7); ctx.fill();
+    ctx.restore();
+  }
+  const hopB = Math.abs(Math.sin(e.runPhase));
+  const moving = !e.thrower || e.x > e.parkX + 4;
+  let drew = false;
+  if (moving) {
+    const frame = NRUN[Math.floor(e.runPhase * 0.55) % 3];
+    drew = drawPose(frame, 0.5, e.x, e.y - hopB * 4, 103, { sy: 1 - (1 - hopB) * 0.06, sx: 1 + (1 - hopB) * 0.04 });
+  }
+  if (!drew) {
+    const ph = e.runPhase;
+    drew = drawActor(1, e.x, e.y - hopB * 2, 96, { sy: (1 + Math.sin(ph * 0.9) * 0.025) * (1 - (1 - hopB) * 0.05) });
+  }
+  if (!drew) { // last-resort silhouette so a missing asset never reads as a bug
+    ctx.fillStyle = '#23232e'; ctx.fillRect(e.x - 16, e.y - 62, 32, 62);
+  }
+  if (e.thrower && e.aiming) { // amber telegraph at the throwing hand
+    ctx.save(); ctx.globalAlpha = 0.55 + Math.sin(S.time * 30) * 0.4;
+    ctx.fillStyle = '#ffb340'; ctx.shadowColor = '#ffb340'; ctx.shadowBlur = 13;
+    ctx.beginPath(); ctx.arc(e.x - 36, e.y - 52, 6, 0, 7); ctx.fill(); ctx.restore();
+  }
+}
+function drawSkyEnemy(e) {
+  const bobY = Math.sin(e.bobPhase) * 5;
+  if (e.state === 'strike') {
+    ctx.strokeStyle = 'rgba(255,159,67,.5)'; ctx.lineWidth = 3;
+    for (let i = -1; i <= 1; i++) { ctx.beginPath(); ctx.moveTo(e.x + 16, e.y + i * 9); ctx.lineTo(e.x + 58, e.y + i * 9); ctx.stroke(); }
+  }
+  drawActor(3, e.x, e.y + 30 + bobY, 104, {});
+  if (e.state === 'windup' || e.state === 'strike') {
+    ctx.save();
+    ctx.strokeStyle = 'rgba(255,32,56,' + (0.6 + Math.sin(S.time * 16) * 0.4) + ')';
+    ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.arc(e.x, e.y + bobY, 52 + Math.sin(S.time * 10) * 3, 0, 7); ctx.stroke();
+    if (FX.threat.complete && FX.threat.naturalWidth) ctx.drawImage(FX.threat, e.x - 15, e.y + bobY - 92, 30, 30);
+    else { ctx.fillStyle = '#ff2038'; ctx.font = '900 13px Arial'; ctx.textAlign = 'center'; ctx.fillText('▼', e.x, e.y + bobY - 58); }
+    ctx.restore();
+  }
+  if (e.state === 'windup') { // the lock warning rides over the fight
+    ctx.save(); ctx.textAlign = 'center';
+    ctx.fillStyle = Math.sin(S.time * 18) > 0 ? '#ff2038' : '#ffffff';
+    ctx.font = '900 19px Arial';
+    ctx.fillText('AERIAL THREAT DETECTED', W / 2, 84);
+    ctx.restore();
+  }
+}
+function drawRonin(r) {
+  shadowAt(r.x, GROUND_Y, 44);
+  const rBob = Math.sin(S.time * 1.9 + 1.3) * 2.4 - Math.abs(Math.sin(r.runPhase)) * 3;
+  if (!drawActor(2, r.x, r.y + rBob, 168, { sy: 1 + Math.sin(S.time * 1.9 + 1.3) * 0.025 })) {
+    ctx.fillStyle = '#1d1d28'; ctx.fillRect(r.x - 26, r.y - 120, 52, 120);
+  }
+  const p = S.pursuit;
+  if (p && p.telegraph > 0) { // his sweep line flashes across the ground
+    ctx.save(); ctx.globalAlpha = 0.3 + Math.sin(S.time * 26) * 0.18;
+    ctx.strokeStyle = '#ff2038'; ctx.lineWidth = 3; ctx.shadowColor = '#ff2038'; ctx.shadowBlur = 10;
+    ctx.beginPath(); ctx.moveTo(r.x + 30, GROUND_Y - 52); ctx.lineTo(S.halo.x + 30, GROUND_Y - 52); ctx.stroke();
+    if (FX.threat.complete && FX.threat.naturalWidth) ctx.drawImage(FX.threat, r.x - 16, r.y - 168, 44, 44); // the threat mark (pack 4)
+    else { ctx.fillStyle = '#ff2038'; ctx.font = '900 30px Arial'; ctx.textAlign = 'center'; ctx.fillText('!', r.x + 6, r.y - 128); }
+    ctx.restore();
+  }
+}
+// glowing projectile sprites (pack 4): lit core, spinning, energy tail
+// behind the velocity. The glow is art — the hitbox never grows.
+function drawGlowShot(img, tail, x, y, vx, spin, size, glowColor) {
+  ctx.save(); ctx.translate(x, y);
+  if (tail && tail.complete && tail.naturalWidth) {
+    ctx.save();
+    ctx.rotate(vx < 0 ? Math.PI : 0);
+    ctx.globalAlpha = 0.85;
+    const tl = size * 2.1;
+    ctx.drawImage(tail, -tl - size * 0.28, -size * 0.52, tl, size * 1.04);
+    ctx.restore();
+  }
+  ctx.rotate(spin);
+  if (img && img.complete && img.naturalWidth) {
+    ctx.shadowColor = glowColor; ctx.shadowBlur = 20;
+    ctx.drawImage(img, -size / 2, -size / 2, size, size);
+  }
+  ctx.restore();
+}
+function drawProjectile(p) {
+  if (p.reflected) drawGlowShot(FX.ret, FX.retTail, p.x, p.y, 1, p.spin, 42, '#ff2a4d');
+  else drawGlowShot(FX.hostile, FX.hostileTail, p.x, p.y, -1, p.spin, 42, '#ff9f43');
+}
+
+// ============================================================
+// DRAW — Halo
+// ============================================================
+function drawHaloRings(x, y) {
+  const h = S.halo;
+  if (h.shieldT > 0 || h.parryT > 0) {
+    // FRONT SHIELD — a curved barrier plate in front of her, facing the
+    // threat. Nothing behind her, nothing around her. (Will, 2026-12-31)
+    if (FX.shield.complete && FX.shield.naturalWidth) { // pack-4 hex plate, on her forearms in front of her
+      const fl = h.parryT > 0 ? 1.22 : 1, sz = 118 * fl;
+      ctx.save(); ctx.globalAlpha = h.parryT > 0 ? 1 : 0.92;
+      ctx.drawImage(FX.shield, x + 58 - sz / 2, y - 58 - sz / 2, sz, sz);
+      ctx.restore();
+    } else ctx.save();
+    const cxp = x + 54, cyp = y - 58;
+    const fl = h.parryT > 0 ? 1.3 : 1; // the plate flares on impact
+    ctx.strokeStyle = 'rgba(255,45,85,.28)'; ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.moveTo(x + 20, y - 76); ctx.lineTo(cxp - 8, cyp - 54 * fl); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(x + 20, y - 42); ctx.lineTo(cxp - 8, cyp + 54 * fl); ctx.stroke();
+    const layers = [[41, 7, 'rgba(255,45,85,.16)', 0], [38.5, 3.4, 'rgba(255,45,85,.55)', 0], [36, 1.9, 'rgba(255,208,218,.95)', 8]];
+    for (const [rx, lw, col, blur] of layers) {
+      ctx.beginPath();
+      ctx.ellipse(cxp, cyp, rx * fl, 66 * fl, 0, -1.12, 1.12);
+      ctx.strokeStyle = col; ctx.lineWidth = lw;
+      ctx.shadowColor = '#ff2038'; ctx.shadowBlur = blur;
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+  if (h.protectT > 0) { // post-Overdrive protection reads as a front guard too
+    ctx.save();
+    ctx.strokeStyle = 'rgba(125,249,255,' + (0.4 + Math.sin(S.time * 9) * 0.25) + ')'; ctx.lineWidth = 2;
+    ctx.shadowColor = '#7df9ff'; ctx.shadowBlur = 10;
+    ctx.beginPath(); ctx.ellipse(x + 40, y - 58, 52, 76, 0, -1.2, 1.2); ctx.stroke();
+    ctx.restore();
+  }
+}
+function drawHalo() {
+  const h = S.halo;
+  if (S.mode === 'gameover') return; // dissolved into pixels already
+  // scarf ribbon
+  if (S.ribbon.length > 2) {
+    ctx.save(); ctx.lineCap = 'round';
+    for (let i = 1; i < S.ribbon.length; i++) {
+      const p0 = S.ribbon[i - 1], p1 = S.ribbon[i];
+      const f = 1 - i / S.ribbon.length;
+      ctx.strokeStyle = 'rgba(235,30,55,' + (0.30 * f * (h.dodgeT > 0 ? 1.6 : 1)) + ')';
+      ctx.lineWidth = 1 + 9 * f;
+      ctx.beginPath(); ctx.moveTo(p0.x, p0.y + Math.sin(i * 0.7 + S.time * 6) * 2); ctx.lineTo(p1.x, p1.y); ctx.stroke();
+    }
+    ctx.restore();
+  }
+  if (S.mode === 'overdrive' && FX.odfx.complete && FX.odfx.naturalWidth) { // the Overdrive flare burns behind her
+    const osz = 205 + Math.sin(S.time * 7) * 14;
+    ctx.save(); ctx.globalAlpha = 0.5;
+    ctx.drawImage(FX.odfx, h.x + 4 - osz / 2, h.y - 60 - osz / 2, osz, osz);
+    ctx.restore();
+  }
+  if (h.grounded) shadowAt(h.x + 4, GROUND_Y, 30);
+  if (h.dodgeT > 0) { // dodge wind streaks
+    ctx.save(); ctx.strokeStyle = 'rgba(190,240,255,.5)'; ctx.lineWidth = 2;
+    for (let i = 0; i < 4; i++) {
+      const sy = h.y - 26 - i * 15 + Math.sin(S.time * 30 + i) * 2;
+      ctx.beginPath(); ctx.moveTo(h.x - 26, sy); ctx.lineTo(h.x - 74 - i * 9, sy); ctx.stroke();
+    }
+    ctx.restore();
+  }
+  // POSE LADDER — transitions first, then the run cycle underneath it all
+  let drew = false;
+  const air = !h.grounded;
+  if (S.pair) drew = drawPairHalo(); // SNAP V2 — a live pair owns her pose outright
+  if (!drew && h.dodgeT > 0) { // ground: six beats. air: the vault — arch, flip, dive, open
+    const dp = 1 - h.dodgeT / CONFIG.dodgeTime;
+    if (air) {
+      if (dp < 0.25) drew = drawPose(POSES.v1, 0.5, h.x, h.y, 128, {});
+      else if (dp < 0.5) drew = drawPose(POSES.v2, 0.5, h.x + 4, h.y, 126, {});
+      else if (dp < 0.75) drew = drawPose(POSES.v3, 0.5, h.x + 6, h.y, 128, {});
+      else drew = drawPose(POSES.v4, 0.5, h.x + 4, h.y, 126, {});
+    } else {
+      if (dp < 0.13) drew = drawPose(POSES.dgather, 0.5, h.x, h.y, 121, {});
+      else if (dp < 0.34) drew = drawPose(POSES.dodge, POSE_ANCHOR.dodge, h.x + 8, h.y, 130, {});
+      else if (dp < 0.56) drew = drawPose(POSES.droll, 0.5, h.x + 6, h.y, 116, {});
+      else if (dp < 0.74) drew = drawPose(POSES.d03, 0.5, h.x + 5, h.y, 122, {});
+      else if (dp < 0.90) drew = drawPose(POSES.dexit, 0.5, h.x + 4, h.y, 130, {});
+      else drew = drawPose(POSES.d04, 0.5, h.x + 4, h.y, 126, {});
+    }
+  }
+  else if (h.counterT > 0) drew = drawPose(h.counterT > 0.18 ? POSES.p3 : POSES.p4, 0.5, h.x, h.y, 130, {}); // the Ronin reverse cut: blade behind her, then the reset
+  else if (h.parryT > 0) drew = drawPose(air ? POSES.h4 : (h.parryStar ? POSES.p2 : POSES.bimpact), 0.5, h.x, h.y, 128, {}); // the contact beat
+  else if (h.shieldT > 0) { // air: she floats the guard. ground: raise, then brace behind the front plate
+    if (air) drew = drawPose(POSES.h3, 0.5, h.x, h.y, 124, {});
+    else {
+      const bp = 1 - h.shieldT / CONFIG.blockTime;
+      drew = drawPose(bp < 0.32 ? POSES.braise : POSES.block, 0.5, h.x, h.y, 126, {});
+    }
+  }
+  else if (h.blockRelT > 0) drew = drawPose(air ? POSES.a01 : POSES.brelease, 0.5, h.x, h.y, 126, {}); // air guard recoils, ground guard opens
+  else if (h.slamming) drew = h.slamT < 0.09 ? drawPose(POSES.a03, 0.5, h.x + 6, h.y + 12, 146, {}) : drawPose(POSES.sdive, 0.5, h.x + 8, h.y + 30, 158, {}); // invert, then the blade-first dive — same body scale as the run (pack-4 normalization)
+  else if (h.dblT > 0) drew = drawPose(POSES.dbl, 0.5, h.x + 4, h.y, 140, {});
+  else if (h.throwT > 0 && h.attackT <= 0) drew = drawPose(h.throwT > 0.12 ? POSES.twind : POSES.trel, 0.5, h.x + 4, h.y, 128, {});
+  else if (h.attackT > 0) {
+    if (air) drew = drawPose(h.vy < 0 ? POSES.c05 : POSES.strike, 0.5, h.x, h.y, 134, {}); // rising slash on the way up, strike on the way down
+    else { // the combo ladder: thrust, turn-and-rise, sweep into the finisher
+      const ap = 1 - h.attackT / CONFIG.attackTime;
+      if (h.chainPose >= 3) drew = drawPose(ap < 0.45 ? POSES.a02 : POSES.c06, 0.5, h.x + 6, h.y, 134, {});
+      else if (h.chainPose === 2) drew = drawPose(ap < 0.5 ? POSES.c04 : POSES.c05, 0.5, h.x + 6, h.y, 132, {});
+      else drew = drawPose(POSES.c03, 0.5, h.x + 6, h.y, 132, {});
+      if (!drew) drew = drawPose(h.slashAlt ? POSES.rslash : POSES.gslash, 0.5, h.x + 6, h.y, 132, {});
+    }
+  }
+  else if (h.finishT > 0 && !air) { // the finisher's cool-down: a second cut, the pass, the sheath
+    const fp = 1 - h.finishT / 0.52;
+    drew = drawPose(fp < 0.34 ? POSES.k1 : (fp < 0.64 ? POSES.k3 : POSES.k4), 0.5, h.x + 4, h.y, 130, {});
+  }
+  else if (air) { // air finish, float, recover, rise, tuck, reach, strike — by what her body is doing
+    if (h.airFinishT > 0) { const jp = 1 - h.airFinishT / 0.36; drew = drawPose(jp < 0.27 ? POSES.j1 : (jp < 0.52 ? POSES.j2 : (jp < 0.77 ? POSES.j3 : POSES.j4)), 0.5, h.x, h.y, 132, {}); }
+    else if (h.jumpHeld && h.vy > -130) drew = drawPose(POSES.glide, 0.5, h.x, h.y - 4, 122, {});
+    else if (h.recoverT > 0) drew = drawPose(POSES.arec, 0.5, h.x, h.y, 126, {});
+    else drew = drawPose(h.vy < -140 ? POSES.rise : (h.vy > 330 ? POSES.strike : (h.vy > 150 ? POSES.a04 : POSES.tuck)), 0.5, h.x, h.y, 128, {});
+  }
+  else if (h.recoverT > 0) drew = drawPose(POSES.recover, POSE_ANCHOR.recover, h.x + 2, h.y, 126, {}); // the breath after a swing
+  else if (h.walkInT > 0) drew = drawPose(POSES.wi, 0.5, h.x, h.y, 130, {}); // WI-01 — she eases out of the run into the Walk
+  else if (S.walkT > 0) {
+    if (h.walkCutT > 0.07) drew = drawPose([POSES.wc1, POSES.wc2, POSES.wc3, POSES.wc4][h.walkCutIdx], 0.5, h.x, h.y, 130, {}); // the cut — she never breaks stride
+    else drew = drawPose([POSES.w1, POSES.w2, POSES.w3, POSES.w4][Math.floor(h.walkPhase) % 4], 0.5, h.x, h.y, 130, {}); // W-01..04 — the walk cycle
+  }
+  else if (h.slideT > 0) drew = drawPose(POSES.c02, 0.52, h.x + 6, h.y, 106, {}); // the slide — low and stretched, gone under (interim frame; pack 6 upgrades it)
+  else if (h.walkOutT > 0) drew = drawPose(POSES.wo, 0.5, h.x, h.y, 132, {}); // WO-01 — the burst back into the sprint
+  else if (S.elapsed < 10) drew = drawPose([POSES.w1, POSES.w2, POSES.w3, POSES.w4][Math.floor(h.walkPhase) % 4], 0.5, h.x, h.y, 130, {}); // the WALK stage — every run opens on the walk
+  else if (h.slamImpactT > 0) drew = drawPose(h.slamImpactT > 0.26 ? POSES.slamimp : (h.slamImpactT > 0.13 ? POSES.s4 : POSES.c02), 0.5, h.x, h.y, 128, {}); // blade in the earth, the pull free, then the rebound out
+  else if (h.strideT > 0) drew = h.strideT > 0.14 ? drawPose(POSES.land, POSE_ANCHOR.land, h.x, h.y, 124, {}) : drawPose(POSES.stride, 0.5, h.x, h.y, 128, {});
+  if (!drew && !air) { // an enemy closing in and a charge ready: she coils (the windup beat)
+    const winding = h.charges > 0 && S.enemies.some(e => !e.dead && !e.sky && (e.x - h.x) > 138 && (e.x - h.x) < 240);
+    if (winding) drew = drawPose(S.combo > 0 ? POSES.c01 : POSES.windup, 0.5, h.x + 2, h.y, 128, {});
+  }
+  if (!drew && !air) { // THE RUN CYCLE — the heartbeat of the ground game
+    if (S.mode === 'overdrive') { // Overdrive runs hotter: drive frames, faster cadence
+      const OF = [POSES.r01, POSES.r03, POSES.r04, POSES.sprint];
+      drew = drawPose(OF[Math.floor(h.runTime * 13) % 4], 0.5, h.x, h.y, 133, {});
+    } else if (S.elapsed >= 30) { // SPRINT — the R2 cycle owns it (pack 5)
+      const R2 = [POSES.r21, POSES.r22, POSES.r23, POSES.r24];
+      drew = drawRunFrame(R2[Math.floor(h.runTime * 11.5) % 4], h.x, h.y, 133, {});
+    } else if (S.elapsed >= 25) { // the bridge — R2 frames rotate into the run
+      const MIX = [POSES.r21, RUN[1], POSES.r22, RUN[2], POSES.r23, POSES.r24];
+      drew = drawRunFrame(MIX[Math.floor(h.runTime * 10.5) % 6], h.x, h.y, 133, {});
+    } else if (S.elapsed >= 20) { // RUN — full cycle, full cadence
+      const CYC = [RUN[0], RUN[1], POSES.sprint, RUN[2], RUN[3], POSES.passing];
+      drew = drawRunFrame(CYC[Math.floor(h.runTime * 9) % 6], h.x, h.y, 133, {});
+    } else { // JOG (10-20s) — the same cycle, breathing easy
+      const CYC = [RUN[0], RUN[1], POSES.sprint, RUN[2], RUN[3], POSES.passing];
+      drew = drawRunFrame(CYC[Math.floor(h.runTime * 6.5) % 6], h.x, h.y, 133, {});
+    }
+    if (!drew) drew = drawActor(0, h.x, h.y, 118, { rot: Math.sin(h.runTime * 9) * 0.03 });
+  }
+  if (!drew) drawActor(0, h.x, h.y, 118, {});
+  drawHaloRings(h.x, h.y);
+  // the slash flash rides her blade through the swing (pack 4)
+  if (h.attackT > 0 && FX.slash.complete && FX.slash.naturalWidth) {
+    ctx.save();
+    ctx.translate(h.x + 58, h.y - 56);
+    ctx.rotate(h.slashAlt ? 0.55 : -0.35);
+    if (h.slashAlt) ctx.scale(1, -1);
+    ctx.globalAlpha = Math.min(1, h.attackT / (CONFIG.attackTime * 0.5)) * 0.85;
+    ctx.drawImage(FX.slash, -64, -64, 128, 128);
+    ctx.restore();
+  }
+  // scanner eye flare during warnings / Overdrive charge
+  const eyeOn = (S.pursuit && S.pursuit.phase === 'warn') || S.mode === 'overdrive-charge' || S.mode === 'overdrive';
+  if (eyeOn) {
+    ctx.save(); ctx.fillStyle = '#ff2038'; ctx.shadowColor = '#ff2038'; ctx.shadowBlur = 12;
+    ctx.beginPath(); ctx.arc(h.x + 15, h.y - 102, 3.6 + Math.sin(S.time * 10) * 0.8, 0, 7); ctx.fill();
+    ctx.restore();
+  }
+}
+
+
+// ============================================================
+// CINEMATIC LAYER — grain, grade, vignette, depth petals
+// ============================================================
+let GRAIN = null;
+try {
+  GRAIN = document.createElement('canvas');
+  GRAIN.width = GRAIN.height = 256;
+  const gtx = GRAIN.getContext('2d');
+  const id = gtx.createImageData(256, 256);
+  for (let i = 0; i < id.data.length; i += 4) {
+    const v = 118 + Math.random() * 90;
+    id.data[i] = id.data[i + 1] = id.data[i + 2] = v; id.data[i + 3] = 255;
+  }
+  gtx.putImageData(id, 0, 0);
+} catch (e) { GRAIN = null; }
+// ---------- scanner layer (pack 4): boot, sweep, lock, threat, landing, crack ----------
+function drawScannerFx() {
+  const h = S.halo;
+  const ready = img => img && img.complete && img.naturalWidth;
+  if (S.bootT > 0 && ready(FX.boot) && S.mode !== 'gameover') { // the boot ring spins up around her
+    const p = 1 - S.bootT / 0.9, sz = 120 + p * 50;
+    ctx.save(); ctx.globalAlpha = Math.sin(Math.min(1, p) * Math.PI) * 0.9;
+    ctx.translate(h.x + 4, h.y - 56); ctx.rotate(S.time * 5);
+    ctx.drawImage(FX.boot, -sz / 2, -sz / 2, sz, sz);
+    ctx.restore();
+  }
+  if (S.scanT > 0 && ready(FX.scan)) { // one sweep down the world as the run begins
+    const p = 1 - S.scanT / 1.15, y = -30 + p * (GROUND_Y + 50);
+    ctx.save(); ctx.globalAlpha = 0.5 * Math.sin(Math.min(1, p) * Math.PI);
+    ctx.drawImage(FX.scan, 0, y - 23, W, 46);
+    ctx.restore();
+  }
+  if (S.lockTarget && !S.lockTarget.dead && ready(FX.lock)) { // the scanner locks the nearest threat
+    const e = S.lockTarget, p = 1 - S.lockAnim / 0.85;
+    const sz = 96 - Math.min(1, p * 2.2) * 34; // contracts onto him
+    ctx.save(); ctx.globalAlpha = Math.min(1, p * 3) * (S.lockAnim < 0.25 ? S.lockAnim / 0.25 : 1) * 0.95;
+    ctx.drawImage(FX.lock, e.x - sz / 2, (e.sky ? e.y + 16 : e.y - 52) - sz / 2, sz, sz);
+    ctx.restore();
+  }
+  if (!h.grounded && h.vy > 120 && ready(FX.landing)) { // predicted touchdown
+    const lx = h.x + (h.slamming ? 58 : 8);
+    ctx.save(); ctx.globalAlpha = 0.4 + Math.sin(S.time * 10) * 0.15;
+    ctx.drawImage(FX.landing, lx - 27, GROUND_Y - 27, 54, 54);
+    ctx.restore();
+  }
+  if (S.crackT > 0 && ready(FX.crack)) { // death only: the scanner cracks
+    const sz = 320;
+    ctx.save(); ctx.globalAlpha = Math.min(1, S.crackT / 0.4) * 0.95;
+    ctx.drawImage(FX.crack, h.x + 10 - sz / 2, h.y - 56 - sz / 2, sz, sz);
+    ctx.restore();
+  }
+}
+function drawCinematic() {
+  // foreground cherry branches frame the top (pack 4 — decoration only, no branch mechanics)
+  if (WORLD.branch.complete && WORLD.branch.naturalWidth) {
+    const im = WORLD.branch, bw = 560, bh = bw * im.naturalHeight / im.naturalWidth;
+    ctx.save(); ctx.globalAlpha = 0.92;
+    ctx.translate(0, Math.sin(S.time * 0.7) * 3);
+    ctx.drawImage(im, -30, -20, bw, bh);
+    ctx.translate(W + 30, 0); ctx.scale(-1, 1);
+    ctx.drawImage(im, 0, -30, bw * 0.78, bh * 0.78);
+    ctx.restore();
+  }
+  // storm rain + Overdrive streaks (pack 4)
+  const stageNow = S.mode === 'overdrive' || S.mode === 'overdrive-charge' ? 'od' : S.elapsed < 20 ? 'forest' : S.elapsed < 30 ? 'crimson' : S.elapsed < 45 ? 'neon' : 'storm';
+  if (stageNow === 'storm' && FX.rain.complete && FX.rain.naturalWidth) {
+    ctx.save(); ctx.globalAlpha = 0.26;
+    const oy = (S.time * 640) % 256, ox = (S.time * 130) % 256;
+    for (let x = -256; x < W + 256; x += 256) for (let y = -256; y < H + 256; y += 256)
+      ctx.drawImage(FX.rain, x + ox - 128, y + oy - 256, 256, 256);
+    ctx.restore();
+  }
+  if (S.mode === 'overdrive' && FX.streaks.complete && FX.streaks.naturalWidth) {
+    ctx.save(); ctx.globalAlpha = 0.16;
+    const sx = -((S.scroll * 2.2) % 512);
+    for (let x = sx - 512; x < W + 512; x += 512) for (let y = 0; y < H; y += 512)
+      ctx.drawImage(FX.streaks, x, y, 512, 512);
+    ctx.restore();
+  }
+  let g = ctx.createLinearGradient(0, 0, 0, H);
+  g.addColorStop(0, 'rgba(10,4,32,.20)');
+  g.addColorStop(0.42, 'rgba(10,4,32,0)');
+  g.addColorStop(1, 'rgba(34,2,14,.26)');
+  ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+  g = ctx.createRadialGradient(W * 0.86, H * 0.10, 10, W * 0.86, H * 0.10, 340);
+  g.addColorStop(0, 'rgba(170,200,255,.12)'); g.addColorStop(1, 'rgba(170,200,255,0)');
+  ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+  ctx.fillStyle = 'rgba(255,150,190,.16)';
+  for (let i = 0; i < 5; i++) {
+    const fx = ((i * 389 - S.scroll * 1.5 - S.time * 26) % (W + 160) + W + 160) % (W + 160) - 80;
+    const fy = (i * 151 + S.time * 17) % (H + 60) - 30;
+    ctx.save(); ctx.translate(fx, fy); ctx.rotate(S.time * 0.9 + i * 2.2);
+    ctx.shadowColor = 'rgba(255,150,190,.5)'; ctx.shadowBlur = 16;
+    ctx.beginPath(); ctx.ellipse(0, 0, 13, 7.5, 0, 0, 7); ctx.fill();
+    ctx.restore();
+  }
+  g = ctx.createRadialGradient(W / 2, H / 2, H * 0.42, W / 2, H / 2, H * 0.95);
+  g.addColorStop(0, 'rgba(0,0,12,0)'); g.addColorStop(1, 'rgba(0,0,12,.44)');
+  ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+  if (GRAIN) {
+    ctx.save(); ctx.globalAlpha = 0.05;
+    const ox = -Math.floor(Math.random() * 128), oy = -Math.floor(Math.random() * 128);
+    for (let x = ox; x < W; x += 256) for (let y = oy; y < H; y += 256) ctx.drawImage(GRAIN, x, y);
+    ctx.restore();
+  }
+  if (S.pursuit && S.pursuit.phase === 'warn') {
+    ctx.save();
+    ctx.strokeStyle = 'rgba(255,32,56,' + (0.30 + Math.sin(S.time * 10) * 0.18) + ')';
+    ctx.lineWidth = 12; ctx.shadowColor = '#ff2038'; ctx.shadowBlur = 22;
+    ctx.strokeRect(4, 4, W - 8, H - 8);
+    ctx.restore();
+  }
+}
+
+// ============================================================
+// HUD + CONTROLS
+// ============================================================
+function drawHUD() {
+  const h = S.halo;
+  ctx.textAlign = 'left';
+  // portrait medallion
+  if (artReady(ART.cast)) {
+    const cw = ART.cast.naturalWidth / 2;
+    ctx.save();
+    ctx.beginPath(); ctx.arc(28, 26, 17, 0, 7); ctx.clip();
+    ctx.drawImage(ART.cast, cw * 0.24, cw * 0.06, cw * 0.26, cw * 0.26, 11, 9, 34, 34);
+    ctx.restore();
+    ctx.save(); ctx.strokeStyle = '#ff2038'; ctx.lineWidth = 2; ctx.shadowColor = '#ff2038'; ctx.shadowBlur = 7;
+    ctx.beginPath(); ctx.arc(28, 26, 17, 0, 7); ctx.stroke(); ctx.restore();
+  }
+  ctx.fillStyle = '#fff'; ctx.font = '900 21px Arial';
+  ctx.fillText(Math.floor(S.distance) + 'm', 54, 33);
+  ctx.fillStyle = '#9be9ff'; ctx.font = '700 13px Arial';
+  ctx.fillText(speedMultiplier(S.distance).toFixed(2) + 'x', 138, 33);
+  const nm = milestoneFor(S.nextMilestoneIdx);
+  ctx.fillStyle = '#cfd2dc';
+  ctx.fillText(S.mode === 'overdrive' ? 'OVERDRIVE — TO ' + nm.to + 'm' : 'NEXT OVERDRIVE ' + nm.at + 'm', 206, 33);
+  ctx.textAlign = 'right';
+  ctx.fillStyle = '#ffe14d'; ctx.font = '900 21px Arial';
+  ctx.fillText('SCORE ' + S.score, W - 58, 33);
+  if (S.combo >= 2 && S.walkT <= 0) { // the chain, draining — keep moving or lose it (the Walk tag owns this corner while it lasts)
+    const hot = S.combo >= 12, warm = S.combo >= 8 && !hot;
+    const pop = 1 + Math.max(0, 0.32 - (S.time - (S.comboAt || 0)) * 1.1); // the count pops when it climbs
+    ctx.save();
+    ctx.translate(W - 58, 58); ctx.scale(pop, pop);
+    ctx.fillStyle = hot ? '#ff4757' : (warm ? '#ff9f43' : '#ffd166');
+    ctx.font = '900 ' + (hot ? 21 : 16) + 'px Arial'; ctx.textAlign = 'right';
+    if (hot) { ctx.shadowColor = '#ff2038'; ctx.shadowBlur = 13; }
+    ctx.fillText('COMBO x' + S.combo, 0, 0);
+    ctx.restore();
+    ctx.fillStyle = 'rgba(255,255,255,.16)'; ctx.fillRect(W - 158, 64, 100, 4);
+    ctx.fillStyle = hot ? '#ff4757' : (warm ? '#ff9f43' : '#ffd166');
+    ctx.fillRect(W - 158, 64, 100 * Math.max(0, S.comboT / CONFIG.comboWindow), 4);
+    if (hot) { // x15 triggers THE WALK — the pack-5 special
+      ctx.fillStyle = '#ffffff'; ctx.font = '900 11px Arial'; ctx.textAlign = 'right';
+      ctx.globalAlpha = 0.65 + Math.sin(S.time * 6) * 0.35;
+      ctx.fillText('— THE WALK NEARS —', W - 58, 84);
+      ctx.globalAlpha = 1;
+    }
+  }
+  if (S.walkT > 0) { // the Walk is on — gold, calm, counting her kills
+    ctx.fillStyle = '#ffd166'; ctx.font = '900 19px Arial'; ctx.textAlign = 'right';
+    ctx.shadowColor = '#ffd166'; ctx.shadowBlur = 12;
+    ctx.fillText('THE WALK', W - 58, 58);
+    ctx.shadowBlur = 0;
+    ctx.fillStyle = '#ffffff'; ctx.font = '700 11px Arial';
+    ctx.fillText(S.walkKills + ' / 6 CUT DOWN — ' + Math.ceil(S.walkT) + 's', W - 58, 76);
+    ctx.textAlign = 'left';
+  }
+  ctx.textAlign = 'left';
+  if (S.unlocks.jump || S.unlocks.dodge) {
+    ctx.fillStyle = '#7df9ff'; ctx.font = '700 9px Arial';
+    ctx.fillText([S.unlocks.jump ? '2× JUMP' : '', S.unlocks.dodge ? '2× DODGE' : ''].filter(Boolean).join('  ·  '), 96, 80);
+  }
+  if (S.banner) { // unlock banner, center screen
+    ctx.save(); ctx.globalAlpha = Math.min(1, S.banner.t);
+    ctx.textAlign = 'center';
+    ctx.fillStyle = '#aef7ff'; ctx.font = '900 24px Arial';
+    ctx.shadowColor = '#19e3c2'; ctx.shadowBlur = 16;
+    ctx.fillText(S.banner.text, W / 2, 128);
+    ctx.restore();
+    ctx.textAlign = 'left';
+  }
+  // sword charges — red diamonds + recharge sliver
+  ctx.fillStyle = '#9a9aa8'; ctx.font = '700 10px Arial';
+  ctx.fillText('SWORD', 54, 56);
+  for (let i = 0; i < CONFIG.maxCharges; i++) {
+    const cx = 104 + i * 20, cy = 51;
+    ctx.save(); ctx.translate(cx, cy); ctx.rotate(Math.PI / 4);
+    if (i < h.charges) { ctx.fillStyle = '#ff2038'; ctx.shadowColor = '#ff2038'; ctx.shadowBlur = 8; ctx.fillRect(-5, -5, 10, 10); }
+    else { ctx.strokeStyle = 'rgba(255,255,255,.35)'; ctx.lineWidth = 1.4; ctx.strokeRect(-5, -5, 10, 10); }
+    ctx.restore();
+  }
+  if (h.charges < CONFIG.maxCharges) {
+    ctx.fillStyle = 'rgba(255,255,255,.18)'; ctx.fillRect(96, 62, 56, 3);
+    ctx.fillStyle = '#ff6b81'; ctx.fillRect(96, 62, 56 * Math.min(1, h.chargeT / CONFIG.swordRecharge), 3);
+  } else {
+    ctx.fillStyle = '#ff6b81'; ctx.font = '700 9px Arial'; ctx.fillText('FULL', 96, 66);
+  }
+  // environment chapter card
+  if (S.envFlashT > 0) {
+    const a = Math.min(1, S.envFlashT);
+    ctx.save(); ctx.globalAlpha = a;
+    ctx.font = '900 27px Arial';
+    const name = S.envName, sp = 10;
+    let tw = 0; for (const ch of name) tw += ctx.measureText(ch).width + sp;
+    tw -= sp;
+    ctx.fillStyle = 'rgba(125,249,255,.9)';
+    ctx.fillRect(W / 2 - tw / 2 - 26, 94, tw + 52, 1.5);
+    ctx.fillRect(W / 2 - tw / 2 - 26, 136, tw + 52, 1.5);
+    ctx.fillStyle = '#fff'; ctx.textAlign = 'left';
+    let cx = W / 2 - tw / 2;
+    for (const ch of name) { ctx.fillText(ch, cx, 124); cx += ctx.measureText(ch).width + sp; }
+    ctx.restore();
+  }
+  // sound + pause
+  ctx.fillStyle = 'rgba(20,20,32,.85)'; ctx.fillRect(SOUND_BTN.x, SOUND_BTN.y, SOUND_BTN.w, SOUND_BTN.h);
+  ctx.fillStyle = '#fff'; ctx.font = '900 10px Arial'; ctx.textAlign = 'center';
+  ctx.fillText(soundOn ? 'SOUND' : 'MUTE', SOUND_BTN.x + 20, SOUND_BTN.y + 19);
+  ctx.fillStyle = 'rgba(20,20,32,.85)'; ctx.fillRect(PAUSE_BTN.x, PAUSE_BTN.y, PAUSE_BTN.w, PAUSE_BTN.h);
+  ctx.fillStyle = '#fff'; ctx.font = '900 15px Arial';
+  ctx.fillText(S.paused ? '>' : '||', PAUSE_BTN.x + 20, PAUSE_BTN.y + 22);
+  // Ronin warning
+  if (S.pursuit && S.pursuit.phase === 'warn' && Math.sin(S.time * 14) > -0.4) {
+    ctx.fillStyle = '#ff2038'; ctx.font = '900 26px Arial';
+    ctx.fillText('WARNING', W / 2, 168);
+    ctx.font = '900 15px Arial'; ctx.fillStyle = '#fff';
+    ctx.fillText('HOSTILE SIGNATURE DETECTED', W / 2, 192);
+    ctx.fillStyle = '#ff2038'; ctx.font = '900 30px Arial'; ctx.textAlign = 'left';
+    ctx.fillText('▶', 26, h.y - 60);
+  }
+  drawControls();
+}
+function drawControls() {
+  const h = S.halo;
+  const inOD = S.mode === 'overdrive' || S.mode === 'overdrive-charge';
+  const defs = [
+    { b: BTNS.up, color: '#40f6ff', cd: 0, cdMax: 1, kind: 'up' },
+    { b: BTNS.down, color: '#40f6ff', cd: 0, cdMax: 1, kind: 'down' },
+    { b: BTNS.slide, color: '#40f6ff', cd: h.slideCd, cdMax: 0.95, kind: 'slide' },
+    { b: BTNS.dodge, color: '#40f6ff', cd: h.dodgeCd, cdMax: S.unlocks.dodge ? 8 : CONFIG.dodgeCd, kind: 'dodge' },
+    { b: BTNS.block, color: '#ff334c', cd: h.blockCd, cdMax: CONFIG.blockCd, kind: 'block' },
+    { b: BTNS.fire, color: '#ffd166', cd: h.fireCd, cdMax: 0.42, kind: 'fire' }
+  ];
+  for (const d of defs) {
+    const b = d.b;
+    ctx.save();
+    ctx.beginPath(); ctx.arc(b.x, b.y, b.r, 0, 7);
+    ctx.fillStyle = 'rgba(8,12,24,.55)'; ctx.fill();
+    ctx.strokeStyle = d.color; ctx.lineWidth = 2.4;
+    ctx.shadowColor = d.color; ctx.shadowBlur = 13; ctx.stroke();
+    ctx.shadowBlur = 0;
+    if (d.cd > 0) { // cooldown sweep
+      ctx.beginPath(); ctx.moveTo(b.x, b.y);
+      ctx.arc(b.x, b.y, b.r - 2, -Math.PI / 2, -Math.PI / 2 + (1 - d.cd / d.cdMax) * Math.PI * 2);
+      ctx.closePath(); ctx.fillStyle = 'rgba(0,0,0,.45)'; ctx.fill();
+      if (d.kind === 'block' && FX.cooldown.complete && FX.cooldown.naturalWidth) { // the scanner cooldown ring (pack 4)
+        ctx.save(); ctx.globalAlpha = 0.85;
+        ctx.drawImage(FX.cooldown, b.x - b.r, b.y - b.r, b.r * 2, b.r * 2);
+        ctx.restore();
+      }
+    }
+    ctx.fillStyle = d.color; ctx.strokeStyle = d.color;
+    ctx.lineWidth = 3.4; ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+    // bold filled glyphs (Will: the old line icons were too thin to read at speed)
+    if (d.kind === 'up') { // one fat arrow
+      ctx.beginPath();
+      ctx.moveTo(b.x, b.y - 14); ctx.lineTo(b.x + 12, b.y + 1); ctx.lineTo(b.x + 5, b.y + 1);
+      ctx.lineTo(b.x + 5, b.y + 12); ctx.lineTo(b.x - 5, b.y + 12); ctx.lineTo(b.x - 5, b.y + 1);
+      ctx.lineTo(b.x - 12, b.y + 1); ctx.closePath(); ctx.fill();
+    } else if (d.kind === 'down') { // fat arrow into the ground line
+      ctx.beginPath();
+      ctx.moveTo(b.x, b.y + 8); ctx.lineTo(b.x + 12, b.y - 7); ctx.lineTo(b.x + 5, b.y - 7);
+      ctx.lineTo(b.x + 5, b.y - 14); ctx.lineTo(b.x - 5, b.y - 14); ctx.lineTo(b.x - 5, b.y - 7);
+      ctx.lineTo(b.x - 12, b.y - 7); ctx.closePath(); ctx.fill();
+      ctx.fillRect(b.x - 14, b.y + 11, 28, 3.6);
+    } else if (d.kind === 'slide') { // a low swoosh over a ground line
+      ctx.beginPath();
+      ctx.moveTo(b.x - 17, b.y + 6); ctx.lineTo(b.x + 9, b.y + 6); ctx.lineTo(b.x + 18, b.y - 4);
+      ctx.lineTo(b.x - 7, b.y - 4); ctx.closePath(); ctx.fill();
+      ctx.fillRect(b.x - 17, b.y + 10.5, 34, 3.2);
+      ctx.lineWidth = 2.6;
+      ctx.beginPath(); ctx.moveTo(b.x - 19, b.y - 8); ctx.lineTo(b.x - 11, b.y - 8); ctx.stroke();
+    } else if (d.kind === 'dodge') { // the roll — a circular arrow
+      ctx.lineWidth = 4.6;
+      ctx.beginPath(); ctx.arc(b.x, b.y - 2, 10.5, -0.5, Math.PI * 1.35); ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(b.x + 13.5, b.y - 10); ctx.lineTo(b.x + 4.5, b.y - 12.5); ctx.lineTo(b.x + 8.5, b.y - 2.5);
+      ctx.closePath(); ctx.fill();
+      ctx.lineWidth = 2.4;
+      ctx.beginPath(); ctx.moveTo(b.x - 20, b.y - 6); ctx.lineTo(b.x - 13, b.y - 6); ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(b.x - 20, b.y + 3); ctx.lineTo(b.x - 13, b.y + 3); ctx.stroke();
+    } else if (d.kind === 'fire') { // a real shuriken — four blades and a hub
+      for (let i = 0; i < 4; i++) {
+        ctx.save(); ctx.translate(b.x, b.y - 3); ctx.rotate(i * Math.PI / 2 + Math.PI / 4);
+        ctx.beginPath(); ctx.moveTo(0, 0); ctx.lineTo(4.2, -4.5); ctx.lineTo(2.8, -14.5); ctx.lineTo(9.5, -5.5);
+        ctx.closePath(); ctx.fill();
+        ctx.restore();
+      }
+      ctx.save(); ctx.fillStyle = 'rgba(5,5,12,.9)';
+      ctx.beginPath(); ctx.arc(b.x, b.y - 3, 3, 0, 7); ctx.fill(); ctx.restore();
+    } else if (d.kind === 'block') { // filled shield, cut chevron
+      ctx.beginPath();
+      ctx.moveTo(b.x, b.y - 14); ctx.lineTo(b.x + 11, b.y - 9); ctx.lineTo(b.x + 11, b.y + 2);
+      ctx.quadraticCurveTo(b.x + 11, b.y + 11, b.x, b.y + 16);
+      ctx.quadraticCurveTo(b.x - 11, b.y + 11, b.x - 11, b.y + 2);
+      ctx.lineTo(b.x - 11, b.y - 9); ctx.closePath(); ctx.fill();
+      ctx.save(); ctx.strokeStyle = 'rgba(5,5,12,.85)'; ctx.lineWidth = 2.6;
+      ctx.beginPath(); ctx.moveTo(b.x - 5.5, b.y - 4); ctx.lineTo(b.x, b.y + 2); ctx.lineTo(b.x + 5.5, b.y - 4); ctx.stroke();
+      ctx.restore();
+    }
+    ctx.font = '900 10px Arial'; ctx.textAlign = 'center';
+    ctx.fillText(inOD ? 'AUTO' : b.label, b.x, b.y + 27);
+    ctx.restore();
+  }
+  // dodge charge pips — two once DOUBLE DODGE is unlocked
+  const maxD = S.unlocks.dodge ? 2 : 1;
+  for (let i = 0; i < maxD; i++) {
+    const px = BTNS.dodge.x - (maxD - 1) * 8 + i * 16, py = BTNS.dodge.y + 41;
+    ctx.save(); ctx.translate(px, py); ctx.rotate(Math.PI / 4);
+    if (i < h.dodgeCharges) { ctx.fillStyle = '#40f6ff'; ctx.shadowColor = '#40f6ff'; ctx.shadowBlur = 6; ctx.fillRect(-3.4, -3.4, 6.8, 6.8); }
+    else { ctx.strokeStyle = 'rgba(255,255,255,.35)'; ctx.lineWidth = 1.2; ctx.strokeRect(-3.4, -3.4, 6.8, 6.8); }
+    ctx.restore();
+  }
+  // shuriken state rides the FIRE button (Will): pips show the rack,
+  // and a gold ring around the button fills as the next one recharges
+  for (let i = 0; i < CONFIG.maxCharges; i++) {
+    const px = BTNS.fire.x - (CONFIG.maxCharges - 1) * 8 + i * 16, py = BTNS.fire.y + 41;
+    ctx.save(); ctx.translate(px, py); ctx.rotate(Math.PI / 4);
+    if (i < h.charges) { ctx.fillStyle = '#ffd166'; ctx.shadowColor = '#ffd166'; ctx.shadowBlur = 6; ctx.fillRect(-3.4, -3.4, 6.8, 6.8); }
+    else { ctx.strokeStyle = 'rgba(255,255,255,.35)'; ctx.lineWidth = 1.2; ctx.strokeRect(-3.4, -3.4, 6.8, 6.8); }
+    ctx.restore();
+  }
+  if (h.charges < CONFIG.maxCharges) {
+    ctx.save();
+    ctx.beginPath();
+    ctx.arc(BTNS.fire.x, BTNS.fire.y, BTNS.fire.r + 5, -Math.PI / 2, -Math.PI / 2 + Math.min(1, h.chargeT / CONFIG.swordRecharge) * Math.PI * 2);
+    ctx.strokeStyle = '#ffd166'; ctx.lineWidth = 3; ctx.stroke();
+    ctx.restore();
+  }
+}
+
+// ============================================================
+// MAIN DRAW + OVERLAYS
+// ============================================================
+function drawMenuButton(x, y, w, h, color, label) {
+  ctx.save();
+  ctx.fillStyle = 'rgba(5,5,12,.72)';
+  ctx.strokeStyle = color; ctx.lineWidth = 2;
+  ctx.shadowColor = color; ctx.shadowBlur = 8;
+  ctx.beginPath(); ctx.roundRect(x, y, w, h, 10); ctx.fill(); ctx.stroke();
+  ctx.shadowBlur = 0;
+  ctx.fillStyle = '#fff'; ctx.font = '900 15px Arial'; ctx.textAlign = 'center';
+  ctx.fillText(label, x + w / 2, y + h / 2 + 5);
+  ctx.restore();
+}
+function draw() {
+  ctx.save();
+  if (S.shake > 0 || S.shakeY > 0) ctx.translate((Math.random() - 0.5) * S.shake, (Math.random() - 0.5) * S.shake + (S.shakeY || 0));
+  if (S.zoom > 1.001) { ctx.translate(W / 2, H / 2); ctx.scale(S.zoom, S.zoom); ctx.translate(-W / 2, -H / 2); }
+  drawBackground();
+  drawGround();
+  if (S.mode === 'lab') { drawLabStage(); ctx.restore(); return; }
+  if (S.pursuit && S.pursuit.ronin && !S.pursuit.ronin.dead) drawRonin(S.pursuit.ronin);
+  for (const e of S.enemies) if (!e.dead) drawEnemy(e);
+  drawDying();
+  for (const p of S.projectiles) if (!p.dead) drawProjectile(p);
+  for (const s of S.shots) if (!s.dead) drawShot(s);
+  for (const a of S.afterimages) drawActor(0, a.x, a.y, 118, { alpha: Math.max(0, a.t) * 0.9, ghost: true });
+  drawHalo();
+  drawFx();
+  drawScannerFx();
+  for (const pt of S.particles) {
+    ctx.globalAlpha = Math.max(0, pt.life / pt.max);
+    ctx.fillStyle = pt.color;
+    ctx.fillRect(pt.x - pt.size / 2, pt.y - pt.size / 2, pt.size, pt.size);
+  }
+  ctx.globalAlpha = 1;
+  for (const r of S.ripples) {
+    ctx.save(); ctx.globalAlpha = Math.max(0, r.life * 2.4);
+    ctx.strokeStyle = r.color; ctx.lineWidth = 2.2;
+    ctx.shadowColor = r.color; ctx.shadowBlur = 8;
+    ctx.beginPath(); ctx.ellipse(r.x, r.y, r.r, r.r * 0.32, 0, 0, 7); ctx.stroke();
+    ctx.restore();
+  }
+  for (const a of S.arcs) {
+    const p = a.t / a.max;
+    ctx.save();
+    ctx.strokeStyle = 'rgba(255,45,85,' + (0.85 * (1 - p)) + ')'; ctx.lineWidth = 5 - p * 3;
+    ctx.shadowColor = '#ff2038'; ctx.shadowBlur = 12;
+    ctx.beginPath(); ctx.arc(a.x, a.y, 20 + p * 46, a.ang - 0.9 + p * 0.8, a.ang + 0.9 + p * 0.8); ctx.stroke();
+    ctx.strokeStyle = 'rgba(255,255,255,' + (0.7 * (1 - p)) + ')'; ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.arc(a.x, a.y, 15 + p * 38, a.ang - 0.8 + p * 0.8, a.ang + 0.8 + p * 0.8); ctx.stroke();
+    ctx.restore();
+  }
+  for (const f of S.flashes) {
+    const p = Math.max(0, f.t / f.max);
+    const g = ctx.createRadialGradient(f.x, f.y, 2, f.x, f.y, 64);
+    g.addColorStop(0, 'rgba(255,240,240,' + (0.55 * p) + ')');
+    g.addColorStop(0.35, 'rgba(255,60,80,' + (0.30 * p) + ')');
+    g.addColorStop(1, 'rgba(255,60,80,0)');
+    ctx.save(); ctx.globalCompositeOperation = 'lighter';
+    ctx.fillStyle = g; ctx.beginPath(); ctx.arc(f.x, f.y, 64, 0, 7); ctx.fill();
+    ctx.restore();
+  }
+  for (const f of S.floaters) {
+    ctx.save(); ctx.globalAlpha = Math.min(1, f.life * 1.6);
+    ctx.fillStyle = f.color; ctx.font = '900 14px Arial'; ctx.textAlign = 'center';
+    ctx.shadowColor = 'rgba(0,0,0,.7)'; ctx.shadowBlur = 4;
+    ctx.fillText(f.text, f.x, f.y);
+    ctx.restore();
+  }
+  drawCinematic();
+  ctx.restore();
+
+  if (S.flashT > 0) { ctx.fillStyle = 'rgba(255,32,56,' + (S.flashT * 1.2) + ')'; ctx.fillRect(0, 0, W, H); }
+  if (S.perfectFlashT > 0) { // PERFECT timing — a cyan breath at the frame's edge
+    ctx.save();
+    ctx.strokeStyle = 'rgba(125,249,255,' + (S.perfectFlashT * 0.9) + ')';
+    ctx.lineWidth = 10; ctx.shadowColor = '#7df9ff'; ctx.shadowBlur = 18;
+    ctx.strokeRect(3, 3, W - 6, H - 6);
+    ctx.restore();
+  }
+  if (S.mode === 'playing' || S.mode === 'overdrive' || S.mode === 'overdrive-charge') drawHUD();
+
+  if (S.mode === 'loading') {
+    ctx.fillStyle = 'rgba(3,3,8,.8)'; ctx.fillRect(0, 0, W, H);
+    ctx.textAlign = 'center';
+    ctx.fillStyle = '#fff'; ctx.font = '900 44px Arial';
+    ctx.fillText('HALO RUN', W / 2, 238);
+    ctx.save();
+    ctx.strokeStyle = 'rgba(255,32,56,.22)'; ctx.lineWidth = 5;
+    ctx.beginPath(); ctx.arc(W / 2, 306, 25, 0, 7); ctx.stroke();
+    ctx.strokeStyle = '#ff2038'; ctx.shadowColor = '#ff2038'; ctx.shadowBlur = 10;
+    ctx.beginPath(); ctx.arc(W / 2, 306, 25, S.time * 5, S.time * 5 + 4.2); ctx.stroke();
+    ctx.restore();
+    ctx.fillStyle = '#9a9aa8'; ctx.font = '700 13px Arial';
+    if (window.Z7SETTLED && window.Z7FAILED > 0) ctx.fillText('SOME ART FAILED TO LOAD \u2014 TAP TO RETRY', W / 2, 368); else ctx.fillText('LOADING THE FOREST \u2014 ' + Math.floor((window.Z7PROG != null ? window.Z7PROG : Math.min(1, S.loadT / 1.15)) * 100) + '%', W / 2, 368);
+    ctx.fillStyle = 'rgba(255,255,255,.14)'; ctx.fillRect(W / 2 - 110, 384, 220, 5);
+    ctx.fillStyle = '#ff2038'; ctx.fillRect(W / 2 - 110, 384, 220 * (window.Z7PROG != null ? window.Z7PROG : Math.min(1, S.loadT / 1.15)), 5);
+  }
+
+  if (S.paused) {
+    ctx.fillStyle = 'rgba(0,0,0,.6)'; ctx.fillRect(0, 0, W, H);
+    ctx.fillStyle = '#fff'; ctx.font = '900 40px Arial'; ctx.textAlign = 'center';
+    ctx.fillText('PAUSED', W / 2, H / 2);
+  }
+  if (S.mode === 'title' && !menuVideoEl) { // canvas menu is only the fallback — the animated video menu owns the home screen
+    ctx.fillStyle = 'rgba(3,3,8,.42)'; ctx.fillRect(0, 0, W, H);
+    if (artReady(TITLE_ART)) {
+      const iw = 300, ih = 300;
+      ctx.save();
+      ctx.shadowColor = '#ff2038'; ctx.shadowBlur = 30;
+      ctx.drawImage(TITLE_ART, W / 2 - iw / 2, 14, iw, ih);
+      ctx.restore();
+      ctx.strokeStyle = '#ff2038'; ctx.lineWidth = 2;
+      ctx.strokeRect(W / 2 - iw / 2, 14, iw, ih);
+    }
+    ctx.textAlign = 'center';
+    ctx.fillStyle = '#fff'; ctx.font = '900 42px Arial';
+    ctx.fillText('HALO RUN', W / 2, 350);
+    ctx.font = '700 13px Arial'; ctx.fillStyle = '#ff6b81';
+    ctx.fillText('C Y B E R   S H I N O B I', W / 2, 374);
+    ctx.font = '700 14px Arial'; ctx.fillStyle = '#cfd2dc';
+    ctx.fillText('Run the forest floor. Jump them, cut them, block them, dodge them.', W / 2, 400);
+    ctx.fillText('Your sword is automatic — but every swing costs a charge, and recovery is real.', W / 2, 422);
+    ctx.font = '700 12px Arial'; ctx.fillStyle = '#9a9aa8';
+    ctx.fillText('W — jump (hold to float)      S — slam / slide      A — block      D — dodge      SPACE — fire', W / 2, 446);
+    ctx.font = '700 11.5px Arial'; ctx.fillStyle = '#9be9ff';
+    ctx.fillText('Survive 10s: DOUBLE JUMP  ·  20s: DOUBLE DODGE  ·  Time a move perfectly and the world slows down', W / 2, 466);
+    const rec = loadRecords();
+    if (rec.bestDistance) { ctx.fillStyle = '#ffe14d'; ctx.font = '700 13px Arial'; ctx.fillText('BEST: ' + rec.bestDistance + 'm  |  ' + (rec.bestScore || 0) + ' PTS', W / 2, 58); }
+    if (artReady(POSES.hero)) { // F-16 — she stands watch over the menu
+      const hh = 216, hw = hh * POSES.hero.naturalWidth / POSES.hero.naturalHeight;
+      ctx.drawImage(POSES.hero, W - 252, GROUND_Y - hh, hw, hh);
+    }
+    drawMenuButton(W / 2 - 190, 478, 178, 38, '#ff2038', '▶  RUN');
+    drawMenuButton(W / 2 + 12, 478, 178, 38, '#40f6ff', 'HOW TO PLAY');
+  }
+  if (S.mode === 'howto') {
+    ctx.fillStyle = 'rgba(3,3,10,.88)'; ctx.fillRect(0, 0, W, H);
+    ctx.textAlign = 'center';
+    ctx.fillStyle = '#fff'; ctx.font = '900 30px Arial';
+    ctx.fillText('HOW TO PLAY', W / 2, 74);
+    ctx.font = '700 14.5px Arial'; ctx.fillStyle = '#cfd2dc';
+    ctx.fillText('One hit ends the run. Your sword swings on its own — every swing costs a charge (top-left).', W / 2, 112);
+    ctx.fillText('Charges refill while you are not swinging. Position is the game.', W / 2, 134);
+    ctx.textAlign = 'left';
+    const rows = [
+      ['W / TAP FIELD', 'Jump — HOLD to float, release to fall. Tap = short hop.'],
+      ['S / SLAM', 'In the air: dive. Land ON a head = kill. Plain landing never kills.'],
+      ['A / BLOCK', 'A half-second parry in front of you. Turns enemy stars into kills.'],
+      ['D / DODGE', 'Untouchable, time slows. Refills — two charges after 20 seconds.'],
+      ['SPACE / FIRE', 'Her shuriken. Kills at range and CANCELS enemy stars mid-air.'],
+      ['PERFECT', 'Time any move to the last instant: slow motion and combo fuel.'],
+      ['COMBO', 'Keep acting and the chain lives. Let it lapse and it banks into score.'],
+      ['UNLOCKS', '10 seconds: DOUBLE JUMP.   20 seconds: DOUBLE DODGE.'],
+      ['OVERDRIVE', 'Distance milestones charge it — a burst of invincible speed.'],
+      ['THE RONIN', 'He hunts you down the path. Jump his sweep, dodge it, or cut him.']
+    ];
+    let ry = 178;
+    for (const [k, v] of rows) {
+      ctx.fillStyle = '#7df9ff'; ctx.font = '900 13.5px Arial';
+      ctx.fillText(k, 108, ry);
+      ctx.fillStyle = '#e8e9ee'; ctx.font = '700 13.5px Arial';
+      ctx.fillText(v, 268, ry);
+      ry += 27;
+    }
+    ctx.textAlign = 'center';
+    ctx.fillStyle = '#ffe14d'; ctx.font = '900 15px Arial';
+    if (Math.sin(S.time * 4) > -0.3) ctx.fillText('TAP ANYWHERE TO GO BACK', W / 2, 496);
+  }
+  if (S.mode === 'gameover') {
+    ctx.fillStyle = 'rgba(3,3,8,.74)'; ctx.fillRect(0, 0, W, H);
+    ctx.textAlign = 'center';
+    ctx.fillStyle = '#ff2038'; ctx.font = '900 42px Arial';
+    ctx.fillText('SIGNAL LOST', W / 2, 120);
+    const CAUSES = { ninja: 'BRANCH NINJA BLADE', shuriken: 'THROWING STAR', ronin: 'THE RONIN', sky: 'SKY SHINOBI INTERCEPTION' };
+    ctx.fillStyle = '#ff9f43'; ctx.font = '900 15px Arial';
+    ctx.fillText('CAUSE: ' + (CAUSES[S.deathCause] || 'UNKNOWN'), W / 2, 146);
+    ctx.fillStyle = '#fff'; ctx.font = '900 20px Arial';
+    ctx.fillText('DISTANCE  ' + Math.floor(S.distance) + 'm', W / 2, 176);
+    ctx.fillText('SCORE  ' + S.score, W / 2, 198);
+    ctx.font = '700 15px Arial'; ctx.fillStyle = '#cfd2dc';
+    ctx.fillText('Eliminations: ' + S.kills + '   |   Overdrive eliminations: ' + S.odKills + '   |   Best combo: x' + S.bestCombo, W / 2, 240);
+    ctx.fillText('Ronin encounters: ' + S.stats.roninEncounters + '   |   Ronin eliminations: ' + S.stats.roninKills, W / 2, 268);
+    ctx.fillText('Reverse cuts: ' + S.stats.rearCounters + '   |   Pursuits survived: ' + S.stats.pursuitsSurvived, W / 2, 296);
+    ctx.fillText('Overdrives: ' + S.odCount, W / 2, 324);
+    const rec = loadRecords();
+    ctx.fillStyle = '#9a9aa8'; ctx.font = '700 13px Arial';
+    ctx.fillText('PERSONAL BEST — ' + (rec.bestDistance || 0) + 'm  |  ' + (rec.bestScore || 0) + ' PTS  |  Lifetime Ronin kills: ' + (rec.roninKills || 0), W / 2, 356);
+    if (S.newRecord) { ctx.fillStyle = '#ffe14d'; ctx.font = '900 19px Arial'; ctx.fillText('★ NEW RECORD ★', W / 2, 392); }
+    drawMenuButton(W / 2 - 190, 470, 178, 38, '#9a9aa8', 'MENU');
+    drawMenuButton(W / 2 + 12, 470, 178, 38, '#ff2038', 'RUN AGAIN  ▶');
+  }
+}
+
+// ---------- Z7 ASSET GATE (Jan 1 fix): gameplay cannot start until every sprite image has loaded; failed images auto-retry; loading screen shows real progress; tap retries ----------
+const Z7G = { imgs: [], ready: false, prog: 0, fails: 0, settled: false, retryT: 0, tries: {} };
+window.Z7READY = false; window.Z7PROG = 0; window.Z7FAILED = 0; window.Z7SETTLED = false; window.Z7TOTAL = 0;
+(function z7GateInit() {
+  try {
+    const seen = new Set();
+    const push = (im) => { if (im && typeof im === 'object' && !seen.has(im)) { seen.add(im); Z7G.imgs.push(im); } };
+    const walk = (o, d) => { if (!o || typeof o !== 'object' || d > 3) return; for (const k in o) { const v = o[k]; if (v && typeof v === 'object') { if ('naturalWidth' in v) push(v); else walk(v, d + 1); } } };
+    walk(ART, 1); push(TITLE_ART); walk(POSES, 1); walk(VICTIM, 1); walk(WORLD, 1); walk(FX, 1); walk(RUN, 1); walk(NRUN, 1); walk(LAB, 2); walk(EDUEL, 2);
+    window.Z7TOTAL = Z7G.imgs.length;
+    for (const im of Z7G.imgs) { if (im.decode) { try { const p = im.decode(); if (p && p.catch) p.catch(() => {}); } catch (e) {} } }
+    const cv = document.getElementById && document.getElementById('game');
+    if (cv && cv.addEventListener) cv.addEventListener('pointerdown', () => { try { if (S && S.mode === 'loading' && Z7G.settled && Z7G.fails > 0 && window.Z7RETRY) window.Z7RETRY(); } catch (e) {} });
+  } catch (e) { window.Z7READY = true; window.Z7PROG = 1; }
+})();
+window.Z7TICK = function (dt) {
+  try {
+    let done = 0, fails = 0;
+    for (const im of Z7G.imgs) {
+      if (im.complete && im.naturalWidth > 0) done++;
+      else if (im.complete && im.naturalWidth === 0) fails++;
+    }
+    Z7G.prog = Z7G.imgs.length ? done / Z7G.imgs.length : 1;
+    Z7G.fails = fails; Z7G.settled = (done + fails) >= Z7G.imgs.length;
+    window.Z7PROG = Z7G.prog; window.Z7FAILED = fails; window.Z7SETTLED = Z7G.settled;
+    if (Z7G.settled && fails === 0) { Z7G.ready = true; window.Z7READY = true; return; }
+    if (Z7G.settled && fails > 0) {
+      Z7G.retryT += dt;
+      if (Z7G.retryT > 1.2) {
+        Z7G.retryT = 0;
+        Z7G.imgs.forEach((im, idx) => {
+          if (im.complete && im.naturalWidth === 0 && (Z7G.tries[idx] || 0) < 3) {
+            Z7G.tries[idx] = (Z7G.tries[idx] || 0) + 1;
+            const s = im.src; im.src = ''; im.src = s;
+          }
+        });
+      }
+    }
+  } catch (e) { window.Z7READY = true; }
+};
+window.Z7RETRY = function () { Z7G.tries = {}; for (const im of Z7G.imgs) { if (im.complete && im.naturalWidth === 0) { const s = im.src; im.src = ''; im.src = s; } } };
+
+// ---------- frame loop ----------
+let lastTs = 0;
+function frame(ts) {
+  const dtRaw = Math.min(0.033, lastTs ? (ts - lastTs) / 1000 : 0.016);
+  lastTs = ts;
+  if (!S.paused) { if (S.mode === 'lab') updateLab(dtRaw); else update(dtRaw); }
+  syncMenu();
+  draw();
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+
+</script>
+<!-- ZONE7 ADD-ON: rotate hint + fullscreen button (appended, self-contained) -->
+<style>
+  #z7RotateHint { position: fixed; top: calc(10px + env(safe-area-inset-top)); left: 50%; transform: translateX(-50%);
+    z-index: 9998; display: none; align-items: center; gap: 8px; max-width: 92vw;
+    background: rgba(8,8,12,.88); border: 1px solid #ff3b3b; border-radius: 999px;
+    color: #f2f2f5; font: 700 12.5px/1.25 -apple-system, "Segoe UI", Roboto, sans-serif;
+    letter-spacing: .04em; padding: 8px 12px; box-shadow: 0 0 14px rgba(255,59,59,.35); }
+  #z7RotateHint .z7rot-ico { color: #ffd94d; font-size: 16px; animation: z7rotNudge 1.6s ease-in-out infinite; }
+  @keyframes z7rotNudge { 0%,100% { transform: rotate(0deg);} 50% { transform: rotate(90deg);} }
+  #z7RotateHint .z7rot-x { pointer-events: auto; background: none; border: 0; color: #9a9aa5;
+    font-size: 15px; line-height: 1; padding: 2px 4px; cursor: pointer; }
+  @media (orientation: portrait) and (max-width: 920px) {
+    #z7RotateHint.z7on { display: flex; }
+  }
+  #z7FsBtn { position: fixed; top: calc(10px + env(safe-area-inset-top)); right: 10px; z-index: 9998;
+    width: 40px; height: 40px; border-radius: 10px; border: 1px solid rgba(255,255,255,.35);
+    background: rgba(8,8,12,.72); color: #f2f2f5; font-size: 19px; line-height: 1;
+    display: none; align-items: center; justify-content: center; cursor: pointer; }
+  #z7FsBtn.z7on { display: flex; }
+</style>
+<div id="z7RotateHint" aria-hidden="true"><span class="z7rot-ico">&#8635;</span><span>TURN YOUR PHONE SIDEWAYS FOR THE FULL ARCADE</span><button class="z7rot-x" id="z7RotX" aria-label="Dismiss">&#215;</button></div>
+<button id="z7FsBtn" aria-label="Fullscreen">&#9974;</button>
+<script>
+(function () {
+  var hint = document.getElementById('z7RotateHint');
+  var dismissed = false;
+  function updHint() {
+    if (!hint) return;
+    var portrait = window.innerHeight > window.innerWidth;
+    hint.classList.toggle('z7on', portrait && !dismissed);
+  }
+  var x = document.getElementById('z7RotX');
+  if (x) x.addEventListener('click', function (e) { e.stopPropagation(); dismissed = true; updHint(); });
+  window.addEventListener('resize', updHint);
+  window.addEventListener('orientationchange', function () { setTimeout(updHint, 60); });
+  updHint();
+
+  var btn = document.getElementById('z7FsBtn');
+  var root = document.documentElement;
+  var canFs = !!(root.requestFullscreen || root.webkitRequestFullscreen);
+  function inFs() { return !!(document.fullscreenElement || document.webkitFullscreenElement); }
+  function updBtn() { if (btn) btn.classList.toggle('z7on', canFs && !inFs()); }
+  if (btn && canFs) {
+    btn.addEventListener('click', function (e) {
+      e.stopPropagation();
+      try {
+        if (root.requestFullscreen) { var p = root.requestFullscreen(); if (p && p.catch) p.catch(function () {}); }
+        else if (root.webkitRequestFullscreen) { root.webkitRequestFullscreen(); }
+      } catch (err) {}
+    });
+    document.addEventListener('fullscreenchange', updBtn);
+    document.addEventListener('webkitfullscreenchange', updBtn);
+  }
+  updBtn();
+})();
+</script>
+
+</body>
+</html>
